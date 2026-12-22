@@ -1,0 +1,62 @@
+name: Build UnrestrictedPicker DEB
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure trailing newline in control file
+        run: |
+          if [ -n "$(tail -c1 control)" ]; then
+            echo "" >> control
+          fi
+          cat control
+
+      - name: Install build dependencies
+        run: |
+          brew install ldid dpkg make xz
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Setup Theos and iOS SDK
+        run: |
+          THEOS_DIR="$RUNNER_TEMP/theos"
+          echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
+          git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS_DIR"
+          git clone --depth=1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          mkdir -p "$THEOS_DIR/sdks"
+          if [ -d "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" ]; then
+            cp -R "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$THEOS_DIR/sdks/"
+          else
+            cp -R "$RUNNER_TEMP/sdks"/iPhoneOS16*.sdk "$THEOS_DIR/sdks/" 2>/dev/null || cp -R "$RUNNER_TEMP/sdks"/iPhoneOS*.sdk "$THEOS_DIR/sdks/"
+          fi
+          test -n "$(ls -A "$THEOS_DIR/sdks/")"
+          ls -la "$THEOS_DIR/sdks/"
+
+      - name: Build Rootless DEB
+        run: |
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+
+      - name: Verify DEB and dylib architectures
+        run: |
+          DEB=$(ls packages/*.deb | head -n1)
+          test -f "$DEB"
+          echo "Package: $DEB"
+          dpkg-deb --info "$DEB"
+          dpkg-deb --contents "$DEB"
+          DYLIB=$(find .theos/obj -name "UnrestrictedPicker.dylib" | head -n1)
+          test -f "$DYLIB"
+          lipo -info "$DYLIB"
+
+      - name: Upload DEB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UnrestrictedPicker-rootless-deb
+          path: packages/*.deb
