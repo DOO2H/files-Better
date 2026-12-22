@@ -1,0 +1,692 @@
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+
+static char kOrigAsCopyKey;
+static char kProxyKey;
+
+static NSArray<UTType *> *UPAllOpenUTTypes(void) {
+    return @[UTTypeItem, UTTypeFolder, UTTypeData, UTTypeContent];
+}
+
+static NSArray<NSString *> *UPAllOpenLegacyUTIs(void) {
+    return @[@"public.item", @"public.folder", @"public.data", @"public.content"];
+}
+
+// MARK: - Persistent Security Scopes (keeps folder/file access alive during upload)
+
+static NSMutableArray<NSArray<NSURL *> *> *UPActiveScopeBatches(void) {
+    static NSMutableArray<NSArray<NSURL *> *> *batches = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        batches = [NSMutableArray array];
+    });
+    return batches;
+}
+
+static void UPRetainSecurityScopes(NSArray<NSURL *> *urls) {
+    NSMutableArray<NSURL *> *started = [NSMutableArray array];
+    for (NSURL *url in urls) {
+        if ([url startAccessingSecurityScopedResource]) {
+            [started addObject:url];
+        }
+    }
+    if (started.count == 0) return;
+
+    NSMutableArray<NSArray<NSURL *> *> *batches = UPActiveScopeBatches();
+    @synchronized (batches) {
+        [batches addObject:started];
+        // الاحتفاظ بآخر 12 دفعة فعالة حتى لا تنقطع القراءة أثناء عمليات رفع متعددة
+        while (batches.count > 12) {
+            NSArray<NSURL *> *oldest = batches.firstObject;
+            for (NSURL *oldURL in oldest) {
+                [oldURL stopAccessingSecurityScopedResource];
+            }
+            [batches removeObjectAtIndex:0];
+        }
+    }
+}
+
+// MARK: - Temp Storage Helpers
+
+static NSString *UPBaseTempPath(void) {
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"UnrestrictedPicker"];
+}
+
+static void UPCleanOldTempBatches(void) {
+    NSString *base = UPBaseTempPath();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:base error:nil];
+    // حذف الملفات المؤقتة الأقدم من 24 ساعة فقط لحماية أي رفع طويل جارٍ
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-86400];
+    for (NSString *name in items) {
+        NSString *full = [base stringByAppendingPathComponent:name];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+        NSDate *mod = attrs[NSFileModificationDate];
+        if (mod && [mod compare:cutoff] == NSOrderedAscending) {
+            [fm removeItemAtPath:full error:nil];
+        }
+    }
+}
+
+static NSURL *UPMakeBatchDirectory(NSError **outError) {
+    NSString *batch = [UPBaseTempPath() stringByAppendingPathComponent:[NSUUID UUID].UUIDString];
+    NSURL *dirURL = [NSURL fileURLWithPath:batch isDirectory:YES];
+    BOOL ok = [[NSFileManager defaultManager] createDirectoryAtURL:dirURL
+                                       withIntermediateDirectories:YES
+                                                        attributes:nil
+                                                             error:outError];
+    return ok ? dirURL : nil;
+}
+
+// MARK: - File / Folder Operations
+
+static BOOL UPURLIsDirectory(NSURL *url) {
+    BOOL started = [url startAccessingSecurityScopedResource];
+    NSNumber *isDir = nil;
+    [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+    if (started) [url stopAccessingSecurityScopedResource];
+    return isDir.boolValue;
+}
+
+static NSURL *UPCopyFileSafely(NSURL *sourceURL, NSURL *batchDir, NSUInteger index, NSError **outError) {
+    BOOL started = [sourceURL startAccessingSecurityScopedResource];
+    __block NSURL *resultURL = nil;
+    __block NSError *innerError = nil;
+    NSError *coordError = nil;
+
+    NSString *slotPath = [batchDir.path stringByAppendingPathComponent:[NSString stringWithFormat:@"%lu", (unsigned long)index]];
+    NSURL *slotDir = [NSURL fileURLWithPath:slotPath isDirectory:YES];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtURL:slotDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSString *name = sourceURL.lastPathComponent.length > 0 ? sourceURL.lastPathComponent : @"file";
+    NSURL *destURL = [slotDir URLByAppendingPathComponent:name];
+
+    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    [coordinator coordinateReadingItemAtURL:sourceURL
+                                    options:0
+                                      error:&coordError
+                                 byAccessor:^(NSURL *newURL) {
+        NSNumber *isDir = nil;
+        NSNumber *srcSize = nil;
+        [newURL getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+        [newURL getResourceValue:&srcSize forKey:NSURLFileSizeKey error:nil];
+
+        NSNumber *freeCap = nil;
+        [batchDir getResourceValue:&freeCap forKey:NSURLVolumeAvailableCapacityForImportantUsageKey error:nil];
+        if (!isDir.boolValue && srcSize && freeCap &&
+            freeCap.unsignedLongLongValue < (srcSize.unsignedLongLongValue + 100ULL * 1024ULL * 1024ULL)) {
+            innerError = [NSError errorWithDomain:@"UnrestrictedPicker"
+                                             code:-3
+                                         userInfo:@{NSLocalizedDescriptionKey: @"المساحة المتاحة غير كافية لنسخ هذا الملف بأمان دون إتلافه."}];
+            return;
+        }
+
+        [fm removeItemAtURL:destURL error:nil];
+        NSError *copyError = nil;
+        if ([fm copyItemAtURL:newURL toURL:destURL error:&copyError]) {
+            if (!isDir.boolValue && srcSize) {
+                NSDictionary *destAttrs = [fm attributesOfItemAtPath:destURL.path error:nil];
+                NSNumber *destSize = destAttrs[NSFileSize];
+                if (!destSize || destSize.unsignedLongLongValue != srcSize.unsignedLongLongValue) {
+                    [fm removeItemAtURL:destURL error:nil];
+                    innerError = [NSError errorWithDomain:@"UnrestrictedPicker"
+                                                     code:-4
+                                                 userInfo:@{NSLocalizedDescriptionKey: @"حجم النسخة لم يطابق الملف الأصلي، تم الإلغاء لحماية سلامة الملف."}];
+                    return;
+                }
+            }
+            resultURL = destURL;
+        } else {
+            innerError = copyError;
+        }
+    }];
+
+    if (started) {
+        [sourceURL stopAccessingSecurityScopedResource];
+    }
+    if (!resultURL && outError) {
+        *outError = coordError ?: innerError ?: [NSError errorWithDomain:@"UnrestrictedPicker"
+                                                                    code:-1
+                                                                userInfo:@{NSLocalizedDescriptionKey: @"تعذّر نسخ الملف."}];
+    }
+    return resultURL;
+}
+
+static NSURL *UPZipFolderToTemp(NSURL *folderURL, NSURL *batchDir, NSUInteger index, NSError **outError) {
+    BOOL started = [folderURL startAccessingSecurityScopedResource];
+    __block NSURL *zippedURL = nil;
+    __block NSError *innerError = nil;
+    NSError *coordError = nil;
+
+    // مجلد فرعي مستقل لكل أرشيف لمنع تصادم أسماء المجلدات المتشابهة
+    NSString *slotPath = [batchDir.path stringByAppendingPathComponent:[NSString stringWithFormat:@"%lu", (unsigned long)index]];
+    NSURL *slotDir = [NSURL fileURLWithPath:slotPath isDirectory:YES];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtURL:slotDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    NSString *folderName = folderURL.lastPathComponent.length > 0 ? folderURL.lastPathComponent : @"Folder";
+    NSString *zipName = [NSString stringWithFormat:@"%@.zip", folderName];
+    NSURL *destURL = [slotDir URLByAppendingPathComponent:zipName];
+
+    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    [coordinator coordinateReadingItemAtURL:folderURL
+                                    options:NSFileCoordinatorReadingForUploading
+                                      error:&coordError
+                                 byAccessor:^(NSURL *newURL) {
+        [fm removeItemAtURL:destURL error:nil];
+        NSError *copyError = nil;
+        if ([fm copyItemAtURL:newURL toURL:destURL error:&copyError]) {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:destURL.path error:nil];
+            NSNumber *size = attrs[NSFileSize];
+            if (size && size.unsignedLongLongValue > 0) {
+                zippedURL = destURL;
+            } else {
+                [fm removeItemAtURL:destURL error:nil];
+                innerError = [NSError errorWithDomain:@"UnrestrictedPicker"
+                                                 code:-2
+                                             userInfo:@{NSLocalizedDescriptionKey: @"ملف الـ ZIP الناتج فارغ."}];
+            }
+        } else {
+            innerError = copyError;
+        }
+    }];
+
+    if (started) {
+        [folderURL stopAccessingSecurityScopedResource];
+    }
+    if (!zippedURL && outError) {
+        *outError = coordError ?: innerError ?: [NSError errorWithDomain:@"UnrestrictedPicker"
+                                                                    code:-1
+                                                                userInfo:@{NSLocalizedDescriptionKey: @"تعذّر ضغط المجلد (تأكد من وجود مساحة حرة كافية)."}];
+    }
+    return zippedURL;
+}
+
+// يُفترض أن صلاحية folderURL مفتوحة ومحتفظ بها عبر UPRetainSecurityScopes قبل الاستدعاء
+static NSArray<NSURL *> *UPCollectFilesInFolder(NSURL *folderURL) {
+    NSMutableArray<NSURL *> *files = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDirectoryEnumerator<NSURL *> *en =
+        [fm enumeratorAtURL:folderURL
+ includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsPackageKey]
+                    options:0 // يشمل الملفات المخفية مثل .htaccess و .env
+               errorHandler:^BOOL(NSURL *url, NSError *error) {
+                   return YES;
+               }];
+    for (NSURL *u in en) {
+        NSNumber *isDir = nil;
+        NSNumber *isPkg = nil;
+        [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+        [u getResourceValue:&isPkg forKey:NSURLIsPackageKey error:nil];
+        if (isDir.boolValue && !isPkg.boolValue) {
+            continue;
+        }
+        if (isDir.boolValue && isPkg.boolValue) {
+            [en skipDescendants];
+        }
+        [files addObject:u];
+    }
+    return files;
+}
+
+// MARK: - Safe Presentation Helpers
+
+static UIViewController *UPFindHostViewController(UIDocumentPickerViewController *controller) {
+    UIViewController *vc = controller.presentingViewController;
+    while (vc && vc.isBeingDismissed) {
+        vc = vc.presentingViewController;
+    }
+    if (!vc) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (scene.activationState == UISceneActivationStateForegroundActive &&
+                [scene isKindOfClass:[UIWindowScene class]]) {
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                UIWindow *win = nil;
+                for (UIWindow *w in ws.windows) {
+                    if (w.isKeyWindow) { win = w; break; }
+                }
+                if (!win) win = ws.windows.firstObject;
+                vc = win.rootViewController;
+                break;
+            }
+        }
+    }
+    while (vc.presentedViewController &&
+           !vc.presentedViewController.isBeingDismissed &&
+           vc.presentedViewController != controller) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+static void UPPresentWhenReady(UIDocumentPickerViewController *controller,
+                               UIAlertController *alert,
+                               void (^onPresented)(void),
+                               void (^onFallback)(void),
+                               int attemptsLeft) {
+    if (attemptsLeft <= 0) {
+        if (onFallback) onFallback();
+        return;
+    }
+
+    UIViewController *host = UPFindHostViewController(controller);
+    if (!host || !host.viewIfLoaded || !host.viewIfLoaded.window) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UPPresentWhenReady(controller, alert, onPresented, onFallback, attemptsLeft - 1);
+        });
+        return;
+    }
+
+    if (controller.isBeingDismissed) {
+        id<UIViewControllerTransitionCoordinator> tc = controller.transitionCoordinator ?: host.transitionCoordinator;
+        if (tc) {
+            [tc animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UPPresentWhenReady(controller, alert, onPresented, onFallback, attemptsLeft - 1);
+                });
+            }];
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UPPresentWhenReady(controller, alert, onPresented, onFallback, attemptsLeft - 1);
+        });
+        return;
+    }
+
+    if (host.presentedViewController == controller) {
+        // انتظار قصير للتأكد هل التطبيق سيغلق المنتقي تلقائياً أم ينتظر التفويض
+        if (attemptsLeft > 8) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                UPPresentWhenReady(controller, alert, onPresented, onFallback, attemptsLeft - 1);
+            });
+            return;
+        }
+        host = controller;
+        while (host.presentedViewController && !host.presentedViewController.isBeingDismissed) {
+            host = host.presentedViewController;
+        }
+    } else if (host.presentedViewController && host.presentedViewController.isBeingDismissed) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UPPresentWhenReady(controller, alert, onPresented, onFallback, attemptsLeft - 1);
+        });
+        return;
+    }
+
+    if (host.presentedViewController) {
+        if (onFallback) onFallback();
+        return;
+    }
+
+    [host presentViewController:alert animated:YES completion:onPresented];
+}
+
+static void UPDeliverURLs(id<UIDocumentPickerDelegate> delegate,
+                          UIDocumentPickerViewController *controller,
+                          NSArray<NSURL *> *urls) {
+    if (!delegate) return;
+    if (urls.count == 0) {
+        if ([delegate respondsToSelector:@selector(documentPickerWasCancelled:)]) {
+            [delegate documentPickerWasCancelled:controller];
+        }
+        return;
+    }
+    if ([delegate respondsToSelector:@selector(documentPicker:didPickDocumentsAtURLs:)]) {
+        [delegate documentPicker:controller didPickDocumentsAtURLs:urls];
+    } else if ([delegate respondsToSelector:@selector(documentPicker:didPickDocumentAtURL:)]) {
+        [delegate documentPicker:controller didPickDocumentAtURL:urls.firstObject];
+    }
+}
+
+static void UPShowErrorAndCancel(UIDocumentPickerViewController *controller,
+                                 id<UIDocumentPickerDelegate> real,
+                                 NSString *message) {
+    UIAlertController *errAlert =
+        [UIAlertController alertControllerWithTitle:@"تعذّر إتمام العملية"
+                                            message:message
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [errAlert addAction:[UIAlertAction actionWithTitle:@"حسناً"
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *action) {
+        if ([real respondsToSelector:@selector(documentPickerWasCancelled:)]) {
+            [real documentPickerWasCancelled:controller];
+        }
+    }]];
+    UPPresentWhenReady(controller, errAlert, nil, ^{
+        if ([real respondsToSelector:@selector(documentPickerWasCancelled:)]) {
+            [real documentPickerWasCancelled:controller];
+        }
+    }, 10);
+}
+
+static void UPRunWithLoading(UIDocumentPickerViewController *controller,
+                             NSString *message,
+                             NSArray<NSURL *> *(^workBlock)(NSError **outError),
+                             void (^doneBlock)(NSArray<NSURL *> *results, NSError *error)) {
+    UIAlertController *loading = [UIAlertController alertControllerWithTitle:nil
+                                                                     message:message
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    void (^runWork)(BOOL) = ^(BOOL presented) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *err = nil;
+            NSArray<NSURL *> *out = workBlock(&err);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (presented && loading.presentingViewController) {
+                    [loading dismissViewControllerAnimated:YES completion:^{
+                        doneBlock(out, err);
+                    }];
+                } else {
+                    doneBlock(out, err);
+                }
+            });
+        });
+    };
+
+    UPPresentWhenReady(controller, loading, ^{
+        runWork(YES);
+    }, ^{
+        runWork(NO);
+    }, 10);
+}
+
+// MARK: - Delegate Proxy
+
+@interface UPPickerSafeProxy : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, weak) id<UIDocumentPickerDelegate> realDelegate;
+@end
+
+@implementation UPPickerSafeProxy
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if (aSelector == @selector(documentPicker:didPickDocumentsAtURLs:) ||
+        aSelector == @selector(documentPicker:didPickDocumentAtURL:) ||
+        aSelector == @selector(documentPickerWasCancelled:)) {
+        return YES;
+    }
+    return [self.realDelegate respondsToSelector:aSelector];
+}
+
+- (id)forwardingTargetForSelector:(SEL)aSelector {
+    return self.realDelegate;
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    if ([self.realDelegate respondsToSelector:@selector(documentPickerWasCancelled:)]) {
+        [self.realDelegate documentPickerWasCancelled:controller];
+    }
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentAtURL:(NSURL *)url {
+    if (url) {
+        [self documentPicker:controller didPickDocumentsAtURLs:@[url]];
+    }
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    id<UIDocumentPickerDelegate> real = self.realDelegate;
+    if (!real) return;
+
+    UPCleanOldTempBatches();
+
+    BOOL origAsCopy = [objc_getAssociatedObject(controller, &kOrigAsCopyKey) boolValue];
+    BOOL hasFolder = NO;
+    for (NSURL *u in urls) {
+        if (UPURLIsDirectory(u)) {
+            hasFolder = YES;
+            break;
+        }
+    }
+
+    // حالة الملفات فقط (بدون مجلدات)
+    if (!hasFolder) {
+        if (!origAsCopy) {
+            UPRetainSecurityScopes(urls);
+            UPDeliverURLs(real, controller, urls);
+            return;
+        }
+        UPRunWithLoading(controller, @"جاري تجهيز الملفات بأمان...", ^NSArray<NSURL *> *(NSError **outError) {
+            NSURL *batchDir = UPMakeBatchDirectory(outError);
+            if (!batchDir) return nil;
+            NSMutableArray<NSURL *> *copied = [NSMutableArray arrayWithCapacity:urls.count];
+            for (NSUInteger i = 0; i < urls.count; i++) {
+                NSURL *c = UPCopyFileSafely(urls[i], batchDir, i, outError);
+                if (!c) return nil;
+                [copied addObject:c];
+            }
+            return copied;
+        }, ^(NSArray<NSURL *> *results, NSError *error) {
+            if (error || results.count == 0) {
+                UPShowErrorAndCancel(controller, real, error.localizedDescription ?: @"تعذّر تجهيز الملفات.");
+                return;
+            }
+            UPDeliverURLs(real, controller, results);
+        });
+        return;
+    }
+
+    // حالة اختيار مجلد (أو مجلد مع ملفات)
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"تم اختيار مجلد"
+                                            message:@"اختر طريقة الإرسال مع الحفاظ على سلامة الملفات:"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+
+    __weak UIDocumentPickerViewController *weakController = controller;
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"ضغط المجلد كـ ZIP ورفعه (يعمل بمعظم المواقع)"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        UIDocumentPickerViewController *c = weakController;
+        if (!c) return;
+        UPRunWithLoading(c, @"جاري ضغط المجلد بأمان (قد يستغرق وقتاً للمجلدات الكبيرة)...", ^NSArray<NSURL *> *(NSError **outError) {
+            NSURL *batchDir = UPMakeBatchDirectory(outError);
+            if (!batchDir) return nil;
+            NSMutableArray<NSURL *> *out = [NSMutableArray array];
+            NSMutableArray<NSURL *> *directFiles = [NSMutableArray array];
+            for (NSUInteger i = 0; i < urls.count; i++) {
+                NSURL *u = urls[i];
+                if (UPURLIsDirectory(u)) {
+                    NSURL *zip = UPZipFolderToTemp(u, batchDir, i, outError);
+                    if (!zip) return nil;
+                    [out addObject:zip];
+                } else if (origAsCopy) {
+                    NSURL *copied = UPCopyFileSafely(u, batchDir, i, outError);
+                    if (!copied) return nil;
+                    [out addObject:copied];
+                } else {
+                    [directFiles addObject:u];
+                    [out addObject:u];
+                }
+            }
+            if (directFiles.count > 0) {
+                UPRetainSecurityScopes(directFiles);
+            }
+            return out;
+        }, ^(NSArray<NSURL *> *results, NSError *error) {
+            if (error || results.count == 0) {
+                UPShowErrorAndCancel(c, real, error.localizedDescription ?: @"تعذّر ضغط المجلد.");
+                return;
+            }
+            UPDeliverURLs(real, c, results);
+        });
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"رفع جميع الملفات بداخله مباشرة"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        UIDocumentPickerViewController *c = weakController;
+        if (!c) return;
+        // إبقاء صلاحية المجلد مفتوحة قبل قراءة الملفات الفرعية أو تسليمها للتطبيق
+        UPRetainSecurityScopes(urls);
+        UPRunWithLoading(c, @"جاري قراءة محتويات المجلد...", ^NSArray<NSURL *> *(NSError **outError) {
+            NSMutableArray<NSURL *> *all = [NSMutableArray array];
+            for (NSURL *u in urls) {
+                if (UPURLIsDirectory(u)) {
+                    [all addObjectsFromArray:UPCollectFilesInFolder(u)];
+                } else {
+                    [all addObject:u];
+                }
+            }
+            if (all.count == 0) {
+                if (outError) {
+                    *outError = [NSError errorWithDomain:@"UnrestrictedPicker"
+                                                    code:-5
+                                                userInfo:@{NSLocalizedDescriptionKey: @"المجلد المختار فارغ ولا يحتوي على ملفات."}];
+                }
+                return nil;
+            }
+            if (!origAsCopy) {
+                return all;
+            }
+            NSURL *batchDir = UPMakeBatchDirectory(outError);
+            if (!batchDir) return nil;
+            NSMutableArray<NSURL *> *copied = [NSMutableArray arrayWithCapacity:all.count];
+            for (NSUInteger i = 0; i < all.count; i++) {
+                NSURL *cp = UPCopyFileSafely(all[i], batchDir, i, outError);
+                if (!cp) return nil;
+                [copied addObject:cp];
+            }
+            return copied;
+        }, ^(NSArray<NSURL *> *results, NSError *error) {
+            if (error || results.count == 0) {
+                UPShowErrorAndCancel(c, real, error.localizedDescription ?: @"تعذّر قراءة ملفات المجلد.");
+                return;
+            }
+            UPDeliverURLs(real, c, results);
+        });
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"تمرير المجلد الأصلي كما هو"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        UIDocumentPickerViewController *c = weakController;
+        if (!c) return;
+        UPRetainSecurityScopes(urls);
+        UPDeliverURLs(real, c, urls);
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"إلغاء"
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *action) {
+        UIDocumentPickerViewController *c = weakController;
+        if (c && [real respondsToSelector:@selector(documentPickerWasCancelled:)]) {
+            [real documentPickerWasCancelled:c];
+        }
+    }]];
+
+    UPPresentWhenReady(controller, sheet, nil, ^{
+        UPRetainSecurityScopes(urls);
+        UPDeliverURLs(real, controller, urls);
+    }, 10);
+}
+
+@end
+
+// MARK: - Dynamic DOCConfiguration Hook
+
+@interface DOCConfiguration : NSObject
+@property (nonatomic, copy) NSArray<UTType *> *excludedContentTypes;
+@property (nonatomic, assign) BOOL allowsPickingMultipleItems;
+@end
+
+%group DOCGroup
+
+%hook DOCConfiguration
+- (void)setExcludedContentTypes:(NSArray<UTType *> *)types {
+    %orig(@[]);
+}
+- (void)setAllowsPickingMultipleItems:(BOOL)allows {
+    %orig(YES);
+}
+%end
+
+%end
+
+static void UPEnsureDOCHooked(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        if (!objc_getClass("DOCConfiguration")) {
+            dlopen("/System/Library/PrivateFrameworks/DocumentManager.framework/DocumentManager", RTLD_LAZY);
+        }
+        if (objc_getClass("DOCConfiguration")) {
+            %init(DOCGroup);
+        }
+    });
+}
+
+// MARK: - UIDocumentPickerViewController Hook
+
+%hook UIDocumentPickerViewController
+
+- (instancetype)initForOpeningContentTypes:(NSArray<UTType *> *)contentTypes asCopy:(BOOL)asCopy {
+    UPEnsureDOCHooked();
+    self = %orig(UPAllOpenUTTypes(), NO);
+    if (self) {
+        objc_setAssociatedObject(self, &kOrigAsCopyKey, @(asCopy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        self.allowsMultipleSelection = YES;
+    }
+    return self;
+}
+
+- (instancetype)initForOpeningContentTypes:(NSArray<UTType *> *)contentTypes {
+    UPEnsureDOCHooked();
+    self = %orig(UPAllOpenUTTypes());
+    if (self) {
+        if (!objc_getAssociatedObject(self, &kOrigAsCopyKey)) {
+            objc_setAssociatedObject(self, &kOrigAsCopyKey, @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        self.allowsMultipleSelection = YES;
+    }
+    return self;
+}
+
+- (instancetype)initWithDocumentTypes:(NSArray<NSString *> *)allowedUTIs inMode:(UIDocumentPickerMode)mode {
+    if (mode == UIDocumentPickerModeImport || mode == UIDocumentPickerModeOpen) {
+        UPEnsureDOCHooked();
+        self = %orig(UPAllOpenLegacyUTIs(), UIDocumentPickerModeOpen);
+        if (self) {
+            BOOL wasCopy = (mode == UIDocumentPickerModeImport);
+            objc_setAssociatedObject(self, &kOrigAsCopyKey, @(wasCopy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            self.allowsMultipleSelection = YES;
+        }
+        return self;
+    }
+    return %orig;
+}
+
+- (void)setAllowsMultipleSelection:(BOOL)allowsMultipleSelection {
+    %orig(YES);
+}
+
+- (void)setDelegate:(id<UIDocumentPickerDelegate>)delegate {
+    if (!delegate) {
+        objc_setAssociatedObject(self, &kProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        %orig(nil);
+        return;
+    }
+    if ([delegate isKindOfClass:[UPPickerSafeProxy class]]) {
+        %orig(delegate);
+        return;
+    }
+    UPPickerSafeProxy *proxy = [[UPPickerSafeProxy alloc] init];
+    proxy.realDelegate = delegate;
+    objc_setAssociatedObject(self, &kProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    %orig((id<UIDocumentPickerDelegate>)proxy);
+}
+
+%end
+
+%ctor {
+    NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
+    if (!bundleID || [bundleID isEqualToString:@"com.apple.springboard"]) return;
+    %init;
+    if (objc_getClass("DOCConfiguration")) {
+        UPEnsureDOCHooked();
+    }
+}
