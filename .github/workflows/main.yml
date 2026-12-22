@@ -1,4 +1,4 @@
-name: Build UnrestrictedPicker DEB
+name: Build UnrestrictedPicker DEB (Ubuntu)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
@@ -61,54 +61,41 @@ jobs:
           echo "=== UnrestrictedPicker.plist ==="
           cat UnrestrictedPicker.plist
 
-      - name: Install build dependencies
+      - name: Install Ubuntu build dependencies
         run: |
-          brew install ldid dpkg make xz
-          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl ca-certificates perl python3 \
+            fakeroot dpkg xz-utils zstd bzip2 rsync unzip \
+            pkg-config libssl-dev libplist-dev
+          # مكتبات التشغيل الشائعة لـ clang المُجمّع مسبقاً على Linux (مع مرونة لاختلاف أسماء الحزم بين إصدارات Ubuntu)
+          for pkg in libxml2 libxml2-16 libz3-4 libtinfo6 libncurses6 zlib1g libstdc++6; do
+            sudo apt-get install -y --no-install-recommends "$pkg" 2>/dev/null || true
+          done
 
-      - name: Setup Theos and iOS SDK
+      - name: Setup Theos, Linux iOS Toolchain, and SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           THEOS_DIR="$RUNNER_TEMP/theos"
           echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
           git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS_DIR"
-          git -C "$THEOS_DIR" submodule status || true
-          echo "=== Theos vendor/logos check ==="
-          ls -la "$THEOS_DIR/vendor/" || true
-          ls -la "$THEOS_DIR/vendor/logos/bin/" || true
-          git clone --depth=1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
-          mkdir -p "$THEOS_DIR/sdks"
-          if [ -d "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" ]; then
-            cp -R "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$THEOS_DIR/sdks/"
-          else
-            cp -R "$RUNNER_TEMP/sdks"/iPhoneOS16*.sdk "$THEOS_DIR/sdks/" 2>/dev/null || cp -R "$RUNNER_TEMP/sdks"/iPhoneOS*.sdk "$THEOS_DIR/sdks/"
-          fi
-          test -n "$(ls -A "$THEOS_DIR/sdks/")"
-          ls -la "$THEOS_DIR/sdks/"
 
-      - name: Build Rootless DEB
-        run: |
-          which make
-          make --version
-          make clean || true
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless messages=yes
+          THEOS="$THEOS_DIR" python3 - <<'PY'
+          import json, os, re, shutil, subprocess, sys, urllib.request
 
-      - name: Verify DEB and dylib architectures
-        run: |
-          DEB=$(ls packages/*.deb | head -n1)
-          test -f "$DEB"
-          echo "Package: $DEB"
-          dpkg-deb --info "$DEB"
-          dpkg-deb --contents "$DEB"
-          if [ -f ".theos/obj/UnrestrictedPicker.dylib" ]; then
-            lipo -info ".theos/obj/UnrestrictedPicker.dylib"
-          else
-            DYLIB=$(find .theos/obj -name "UnrestrictedPicker.dylib" | head -n1)
-            test -f "$DYLIB"
-            lipo -info "$DYLIB"
-          fi
+          theos_dir = os.environ["THEOS"]
+          runner_temp = os.environ["RUNNER_TEMP"]
+          token = os.environ.get("GH_TOKEN", "")
+          headers = {"User-Agent": "theos-ubuntu-ci", "Accept": "application/vnd.github+json"}
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
 
-      - name: Upload DEB Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: UnrestrictedPicker-rootless-deb
-          path: packages/*.deb
+          def fetch_json(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def is_valid_asset(name):
+              n = name.lower()
+              if not re.
