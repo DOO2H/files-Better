@@ -7,73 +7,49 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Inspect repository files
+      - name: Verify exact filenames
         run: |
-          python3 - <<'PY'
-          import os, sys
+          echo "=== Root files ==="
+          ls -1A
+          for f in Tweak.x Makefile control UnrestrictedPicker.plist; do
+            if ! ls -1 | grep -Fxq "$f"; then
+              echo "::error::Missing exact file in root: $f"
+              exit 1
+            fi
+          done
+          echo "OK: all required files exist."
 
-          print("=== Exact root filenames (repr) ===")
-          entries = sorted(e for e in os.listdir(".") if e != ".git")
-          for e in entries:
-              print(" ", repr(e))
-
-          print("=== All repo files (depth <= 3) ===")
-          for root, dirs, files in os.walk("."):
-              dirs[:] = sorted(d for d in dirs if d not in (".git", ".theos", "packages"))
-              if root.count(os.sep) > 3:
-                  dirs[:] = []
-                  continue
-              for f in sorted(files):
-                  print(" ", repr(os.path.join(root, f)))
-
-          required = ["Tweak.x", "Makefile", "control", "UnrestrictedPicker.plist"]
-          missing = [name for name in required if name not in entries]
-          if missing:
-              print(f"::error::Missing exact filename(s) in root: {missing}")
-              sys.exit(1)
-          print("OK: All required files found with exact case in repository root.")
-          PY
-
-      - name: Normalize line endings and BOM
+      - name: Clean line endings and BOM
         run: |
-          python3 - <<'PY'
-          for path in ("Makefile", "control", "UnrestrictedPicker.plist", "Tweak.x"):
-              with open(path, "rb") as f:
-                  data = f.read()
-              if data.startswith(b"\xef\xbb\xbf"):
-                  data = data[3:]
-              data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-              if path == "control" and not data.endswith(b"\n"):
-                  data += b"\n"
-              with open(path, "wb") as f:
-                  f.write(data)
-          PY
-          echo "=== Makefile (special chars) ==="
+          for f in Makefile control UnrestrictedPicker.plist Tweak.x; do
+            tmp=$(mktemp)
+            sed '1s/^\xEF\xBB\xBF//' "$f" | tr -d '\r' > "$tmp"
+            mv "$tmp" "$f"
+          done
+          [ -z "$(tail -c1 control)" ] || echo "" >> control
+          echo "=== Makefile ==="
           cat -etv Makefile
           echo "=== control ==="
           cat control
           echo "=== UnrestrictedPicker.plist ==="
           cat UnrestrictedPicker.plist
 
-      - name: Install Ubuntu build dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential git curl ca-certificates perl python3 \
-            fakeroot dpkg xz-utils zstd bzip2 rsync unzip \
-            pkg-config libssl-dev libplist-dev
-          # مكتبات التشغيل الشائعة لـ clang المُجمّع مسبقاً على Linux (مع مرونة لاختلاف أسماء الحزم بين إصدارات Ubuntu)
-          for pkg in libxml2 libxml2-16 libz3-4 libtinfo6 libncurses6 zlib1g libstdc++6; do
-            sudo apt-get install -y --no-install-recommends "$pkg" 2>/dev/null || true
-          done
+            build-essential git curl ca-certificates perl jq \
+            fakeroot dpkg xz-utils zstd bzip2 gzip unzip rsync \
+            pkg-config libssl-dev libplist-dev \
+            libxml2 libz3-4 libtinfo5 libncurses5 zlib1g libstdc++6
 
-      - name: Setup Theos, Linux iOS Toolchain, and SDK
+      - name: Setup Theos, Linux toolchain, and SDK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -81,21 +57,141 @@ jobs:
           echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
           git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS_DIR"
 
-          THEOS="$THEOS_DIR" python3 - <<'PY'
-          import json, os, re, shutil, subprocess, sys, urllib.request
+          TC_DEST="$THEOS_DIR/toolchain/linux/iphone"
+          mkdir -p "$RUNNER_TEMP/tc_dl" "$(dirname "$TC_DEST")"
 
-          theos_dir = os.environ["THEOS"]
-          runner_temp = os.environ["RUNNER_TEMP"]
-          token = os.environ.get("GH_TOKEN", "")
-          headers = {"User-Agent": "theos-ubuntu-ci", "Accept": "application/vnd.github+json"}
-          if token:
-              headers["Authorization"] = f"Bearer {token}"
+          URLS=""
+          if [ -f "$THEOS_DIR/bin/install-theos" ]; then
+            URLS=$(grep -Eo 'https://[^[:space:]"<>]+' "$THEOS_DIR/bin/install-theos" \
+              | tr -d "'" | sed 's/[),;]*$//' \
+              | grep -iE '\.(tar\.(xz|gz|bz2|zst|lzma)|tgz)$' \
+              | grep -iE 'linux|ubuntu|toolchain|llvm|clang' \
+              | grep -viE 'linux[-_]arm64|linux[-_]aarch64|aarch64[-_]linux|arm64[-_]linux|macos|osx|win|sdk|swift|\$' \
+              | sort -u || true)
+          fi
 
-          def fetch_json(url):
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  return json.loads(resp.read().decode("utf-8"))
+          for REPO in L1ghtmann/llvm-project sbingner/llvm-project; do
+            EXTRA=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$REPO/releases?per_page=10" 2>/dev/null \
+              | jq -r '.[].assets[]?.browser_download_url' 2>/dev/null \
+              | grep -iE 'linux|ubuntu|x86_64|amd64' \
+              | grep -iE '\.(tar\.(xz|gz|bz2|zst|lzma)|tgz)$' \
+              | grep -viE 'linux[-_]arm64|linux[-_]aarch64|aarch64[-_]linux|arm64[-_]linux|macos|osx|win|msvc|mingw|android|sdk|symbol|source|swift|armhf|i386|i686' \
+              || true)
+            URLS="$URLS"$'\n'"$EXTRA"
+          done
 
-          def is_valid_asset(name):
-              n = name.lower()
-              if not re.
+          URLS=$(printf '%s\n' "$URLS" | sed '/^$/d' | awk '!seen[$0]++')
+          echo "=== Toolchain candidates ==="
+          echo "$URLS"
+
+          INSTALLED=0
+          for URL in $URLS; do
+            NAME=$(basename "${URL%%\?*}")
+            ARCHIVE="$RUNNER_TEMP/tc_dl/$NAME"
+            EXTRACT="$RUNNER_TEMP/tc_extract"
+            echo "Trying: $URL"
+            if ! curl -fL --retry 2 --connect-timeout 20 -o "$ARCHIVE" "$URL"; then
+              echo "Skip: download failed for $NAME"
+              continue
+            fi
+            rm -rf "$EXTRACT" && mkdir -p "$EXTRACT"
+            case "$NAME" in
+              *.tar.zst)  tar -I zstd -xf "$ARCHIVE" -C "$EXTRACT" || continue ;;
+              *.tar.lzma) tar --lzma -xf "$ARCHIVE" -C "$EXTRACT" || continue ;;
+              *)          tar -xf "$ARCHIVE" -C "$EXTRACT" || continue ;;
+            esac
+            CLANG_PATH=$(find "$EXTRACT" -path '*/bin/clang' \( -type f -o -type l \) | head -n1 || true)
+            if [ -z "$CLANG_PATH" ]; then
+              echo "Skip: no bin/clang in $NAME"
+              continue
+            fi
+            TC_ROOT=$(dirname "$(dirname "$CLANG_PATH")")
+            LINKER_PATH=$(find "$TC_ROOT/bin" -maxdepth 1 \( -name 'ld' -o -name 'ld64' -o -name '*-ld' -o -name '*-ld64' -o -name 'ld.lld' \) | head -n1 || true)
+            if [ -z "$LINKER_PATH" ]; then
+              echo "Skip: no linker in $NAME"
+              continue
+            fi
+            if ! "$TC_ROOT/bin/clang" --version >/dev/null 2>&1; then
+              echo "Skip: clang failed to run in $NAME"
+              ldd "$TC_ROOT/bin/clang" || true
+              continue
+            fi
+            rm -rf "$TC_DEST"
+            mv "$TC_ROOT" "$TC_DEST"
+            INSTALLED=1
+            echo "Installed toolchain from $NAME"
+            break
+          done
+
+          if [ "$INSTALLED" -ne 1 ]; then
+            echo "::error::No working Linux iOS toolchain could be installed."
+            exit 1
+          fi
+
+          "$TC_DEST/bin/clang" --version
+          ls -la "$TC_DEST/bin/" | head -n 30 || true
+
+          if [ ! -x "$TC_DEST/bin/ldid" ] && ! command -v ldid >/dev/null 2>&1; then
+            LDID_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/ProcursusTeam/ldid/releases/latest" 2>/dev/null \
+              | jq -r '.assets[]?.browser_download_url' 2>/dev/null \
+              | grep -iE 'linux.*x86_64|x86_64.*linux' | head -n1 || true)
+            if [ -n "$LDID_URL" ] && curl -fL -o "$RUNNER_TEMP/ldid" "$LDID_URL"; then
+              sudo install -m 0755 "$RUNNER_TEMP/ldid" /usr/local/bin/ldid
+              if ldd /usr/local/bin/ldid 2>/dev/null | grep -q 'not found'; then
+                sudo rm -f /usr/local/bin/ldid
+              fi
+            fi
+          fi
+          if [ ! -x "$TC_DEST/bin/ldid" ] && ! command -v ldid >/dev/null 2>&1; then
+            echo "Building ldid from source..."
+            git clone --depth=1 https://github.com/ProcursusTeam/ldid.git "$RUNNER_TEMP/ldid-src"
+            make -C "$RUNNER_TEMP/ldid-src"
+            if [ -f "$RUNNER_TEMP/ldid-src/ldid" ]; then
+              sudo install -m 0755 "$RUNNER_TEMP/ldid-src/ldid" /usr/local/bin/ldid
+            else
+              sudo make -C "$RUNNER_TEMP/ldid-src" install PREFIX=/usr/local
+            fi
+          fi
+          which ldid || test -x "$TC_DEST/bin/ldid"
+
+          git clone --depth=1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
+          mkdir -p "$THEOS_DIR/sdks"
+          if [ -d "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" ]; then
+            cp -a "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" "$THEOS_DIR/sdks/"
+          else
+            cp -a "$RUNNER_TEMP/sdks"/iPhoneOS16*.sdk "$THEOS_DIR/sdks/" 2>/dev/null \
+              || cp -a "$RUNNER_TEMP/sdks"/iPhoneOS*.sdk "$THEOS_DIR/sdks/"
+          fi
+          test -n "$(ls -A "$THEOS_DIR/sdks/")"
+          ls -la "$THEOS_DIR/sdks/"
+
+      - name: Build Rootless DEB
+        run: |
+          make --version
+          make clean || true
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless messages=yes
+
+      - name: Verify DEB and architectures
+        run: |
+          DEB=$(ls packages/*.deb | head -n1)
+          test -f "$DEB"
+          echo "Package: $DEB"
+          dpkg-deb --info "$DEB"
+          dpkg-deb --contents "$DEB"
+          dpkg-deb --contents "$DEB" | grep -q "UnrestrictedPicker.dylib"
+          dpkg-deb --contents "$DEB" | grep -q "UnrestrictedPicker.plist"
+          DYLIB=$(find .theos/obj -name "UnrestrictedPicker.dylib" | head -n1)
+          test -f "$DYLIB"
+          file "$DYLIB"
+          LIPO=$(find "$THEOS/toolchain/linux/iphone" -name "*lipo" \( -type f -o -type l \) 2>/dev/null | head -n1 || true)
+          if [ -n "$LIPO" ]; then
+            "$LIPO" -info "$DYLIB"
+          fi
+
+      - name: Upload DEB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UnrestrictedPicker-rootless-deb
+          path: packages/*.deb
