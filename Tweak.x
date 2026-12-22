@@ -6,19 +6,11 @@
 
 static char kOrigAsCopyKey;
 static char kProxyKey;
-static char kIsUploadPickerKey;
-static char kIsFolderOnlyPickerKey;
 static char kBypassChooserKey;
 static char kOriginalPickerKey;
 
-static BOOL gUPCreatingFolderPicker = NO;
-
 static NSArray<UTType *> *UPFileOnlyUTTypes(void) {
     return @[UTTypeItem, UTTypeData, UTTypeContent];
-}
-
-static NSArray<NSString *> *UPFileOnlyLegacyUTIs(void) {
-    return @[@"public.item", @"public.data", @"public.content"];
 }
 
 static NSArray<UTType *> *UPFolderOnlyUTTypes(void) {
@@ -243,6 +235,22 @@ static NSArray<NSURL *> *UPCollectFilesInFolder(NSURL *folderURL) {
 }
 
 // MARK: - Safe Presentation Helpers
+
+static void UPPresentPickerWhenReady(UIViewController *presenter,
+                                     UIViewController *pickerToPresent,
+                                     BOOL animated,
+                                     void (^completion)(void),
+                                     int attemptsLeft) {
+    if (!presenter) return;
+    if (presenter.presentedViewController && attemptsLeft > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UPPresentPickerWhenReady(presenter, pickerToPresent, animated, completion, attemptsLeft - 1);
+        });
+        return;
+    }
+    [presenter presentViewController:pickerToPresent animated:animated completion:completion];
+}
 
 static UIViewController *UPFindHostViewController(UIDocumentPickerViewController *controller) {
     UIViewController *vc = controller.presentingViewController;
@@ -651,104 +659,41 @@ static void UPEnsureDOCHooked(void) {
     });
 }
 
-// MARK: - UIDocumentPickerViewController Hooks
+// MARK: - Picker Factory
 
-%hook UIDocumentPickerViewController
-
-- (instancetype)initForOpeningContentTypes:(NSArray<UTType *> *)contentTypes asCopy:(BOOL)asCopy {
+static UIDocumentPickerViewController *UPBuildReplacementPicker(UIDocumentPickerViewController *origPicker,
+                                                                id<UIDocumentPickerDelegate> realDelegate,
+                                                                BOOL origAsCopy,
+                                                                BOOL folderMode) {
     UPEnsureDOCHooked();
-    if (gUPCreatingFolderPicker) {
-        self = %orig(UPFolderOnlyUTTypes(), NO);
-        if (self) {
-            objc_setAssociatedObject(self, &kIsFolderOnlyPickerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, &kBypassChooserKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            self.allowsMultipleSelection = NO;
-            if ([self respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
-                self.shouldShowFileExtensions = YES;
-            }
-        }
-        return self;
-    }
-    self = %orig(UPFileOnlyUTTypes(), NO);
-    if (self) {
-        objc_setAssociatedObject(self, &kIsUploadPickerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(self, &kOrigAsCopyKey, @(asCopy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        self.allowsMultipleSelection = YES;
-        if ([self respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
-            self.shouldShowFileExtensions = YES;
-        }
-    }
-    return self;
-}
+    NSArray<UTType *> *types = folderMode ? UPFolderOnlyUTTypes() : UPFileOnlyUTTypes();
+    UIDocumentPickerViewController *newPicker =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:NO];
 
-- (instancetype)initForOpeningContentTypes:(NSArray<UTType *> *)contentTypes {
-    UPEnsureDOCHooked();
-    if (gUPCreatingFolderPicker) {
-        return [self initForOpeningContentTypes:UPFolderOnlyUTTypes() asCopy:NO];
+    newPicker.allowsMultipleSelection = !folderMode;
+    newPicker.modalPresentationStyle = origPicker.modalPresentationStyle;
+    if (origPicker.directoryURL) {
+        newPicker.directoryURL = origPicker.directoryURL;
     }
-    self = %orig(UPFileOnlyUTTypes());
-    if (self) {
-        objc_setAssociatedObject(self, &kIsUploadPickerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (!objc_getAssociatedObject(self, &kOrigAsCopyKey)) {
-            objc_setAssociatedObject(self, &kOrigAsCopyKey, @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        self.allowsMultipleSelection = YES;
-        if ([self respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
-            self.shouldShowFileExtensions = YES;
-        }
+    if ([newPicker respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
+        newPicker.shouldShowFileExtensions = YES;
     }
-    return self;
-}
 
-- (instancetype)initWithDocumentTypes:(NSArray<NSString *> *)allowedUTIs inMode:(UIDocumentPickerMode)mode {
-    if (mode == UIDocumentPickerModeImport || mode == UIDocumentPickerModeOpen) {
-        UPEnsureDOCHooked();
-        self = %orig(UPFileOnlyLegacyUTIs(), UIDocumentPickerModeOpen);
-        if (self) {
-            objc_setAssociatedObject(self, &kIsUploadPickerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            BOOL wasCopy = (mode == UIDocumentPickerModeImport);
-            objc_setAssociatedObject(self, &kOrigAsCopyKey, @(wasCopy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            self.allowsMultipleSelection = YES;
-            if ([self respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
-                self.shouldShowFileExtensions = YES;
-            }
-        }
-        return self;
-    }
-    return %orig;
-}
-
-- (void)setAllowsMultipleSelection:(BOOL)allowsMultipleSelection {
-    if ([objc_getAssociatedObject(self, &kIsFolderOnlyPickerKey) boolValue]) {
-        %orig(NO);
-        return;
-    }
-    if ([objc_getAssociatedObject(self, &kIsUploadPickerKey) boolValue]) {
-        %orig(YES);
-        return;
-    }
-    %orig(allowsMultipleSelection);
-}
-
-- (void)setDelegate:(id<UIDocumentPickerDelegate>)delegate {
-    if (!delegate) {
-        objc_setAssociatedObject(self, &kProxyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        %orig(nil);
-        return;
-    }
-    if ([delegate isKindOfClass:[UPPickerSafeProxy class]]) {
-        %orig(delegate);
-        return;
-    }
     UPPickerSafeProxy *proxy = [[UPPickerSafeProxy alloc] init];
-    proxy.realDelegate = delegate;
-    objc_setAssociatedObject(self, &kProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    %orig((id<UIDocumentPickerDelegate>)proxy);
+    proxy.realDelegate = realDelegate;
+    objc_setAssociatedObject(newPicker, &kProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(newPicker, &kOrigAsCopyKey, @(origAsCopy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(newPicker, &kOriginalPickerKey, origPicker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(newPicker, &kBypassChooserKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    newPicker.delegate = proxy;
+    if (origPicker.presentationController.delegate) {
+        newPicker.presentationController.delegate = origPicker.presentationController.delegate;
+    }
+    return newPicker;
 }
 
-%end
-
-// MARK: - Mode Chooser Before Presenting Picker
+// MARK: - Intercept Presentation Directly (works with all public & private initializers)
 
 %hook UIViewController
 
@@ -761,58 +706,50 @@ static void UPEnsureDOCHooked(void) {
     }
 
     UIDocumentPickerViewController *picker = (UIDocumentPickerViewController *)viewControllerToPresent;
-    BOOL isUpload = [objc_getAssociatedObject(picker, &kIsUploadPickerKey) boolValue];
-    BOOL bypass = [objc_getAssociatedObject(picker, &kBypassChooserKey) boolValue];
-
-    if (!isUpload || bypass) {
+    if ([objc_getAssociatedObject(picker, &kBypassChooserKey) boolValue]) {
         %orig;
         return;
     }
 
-    objc_setAssociatedObject(picker, &kBypassChooserKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIDocumentPickerMode mode = picker.documentPickerMode;
+    if (mode != UIDocumentPickerModeImport && mode != UIDocumentPickerModeOpen) {
+        %orig;
+        return;
+    }
+
+    id<UIDocumentPickerDelegate> realDelegate = picker.delegate;
+    if ([realDelegate isKindOfClass:[UPPickerSafeProxy class]]) {
+        realDelegate = ((UPPickerSafeProxy *)realDelegate).realDelegate;
+    }
+    BOOL origAsCopy = (mode == UIDocumentPickerModeImport);
 
     UIViewController *presenter = self;
     UIAlertController *chooser =
-        [UIAlertController alertControllerWithTitle:@"UnrestrictedPicker"
-                                            message:@"اختر ما تريد تحديده (iOS يفصل وضع الملفات عن وضع المجلدات):"
+        [UIAlertController alertControllerWithTitle:@"UnrestrictedPicker 1.2"
+                                            message:@"اختر وضع التحديد:"
                                      preferredStyle:UIAlertControllerStyleAlert];
 
     [chooser addAction:[UIAlertAction actionWithTitle:@"ملفات (كل الصيغ + تحديد متعدد)"
                                                 style:UIAlertActionStyleDefault
                                               handler:^(UIAlertAction *action) {
-        [presenter presentViewController:picker animated:flag completion:completion];
+        UIDocumentPickerViewController *filesPicker =
+            UPBuildReplacementPicker(picker, realDelegate, origAsCopy, NO);
+        UPPresentPickerWhenReady(presenter, filesPicker, flag, completion, 10);
     }]];
 
-    [chooser addAction:[UIAlertAction actionWithTitle:@"مجلد كامل (يظهر زر فتح / Open)"
+    [chooser addAction:[UIAlertAction actionWithTitle:@"مجلد كامل (ادخل المجلد واضغط فتح / Open)"
                                                 style:UIAlertActionStyleDefault
                                               handler:^(UIAlertAction *action) {
-        gUPCreatingFolderPicker = YES;
         UIDocumentPickerViewController *folderPicker =
-            [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:UPFolderOnlyUTTypes() asCopy:NO];
-        gUPCreatingFolderPicker = NO;
-
-        NSNumber *origAsCopy = objc_getAssociatedObject(picker, &kOrigAsCopyKey) ?: @(NO);
-        objc_setAssociatedObject(folderPicker, &kOrigAsCopyKey, origAsCopy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(folderPicker, &kOriginalPickerKey, picker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(folderPicker, &kBypassChooserKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-        folderPicker.delegate = picker.delegate;
-        if (picker.directoryURL) {
-            folderPicker.directoryURL = picker.directoryURL;
-        }
-        if ([folderPicker respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
-            folderPicker.shouldShowFileExtensions = YES;
-        }
-
-        [presenter presentViewController:folderPicker animated:flag completion:completion];
+            UPBuildReplacementPicker(picker, realDelegate, origAsCopy, YES);
+        UPPresentPickerWhenReady(presenter, folderPicker, flag, completion, 10);
     }]];
 
     [chooser addAction:[UIAlertAction actionWithTitle:@"إلغاء"
                                                 style:UIAlertActionStyleCancel
                                               handler:^(UIAlertAction *action) {
-        id<UIDocumentPickerDelegate> del = picker.delegate;
-        if ([del respondsToSelector:@selector(documentPickerWasCancelled:)]) {
-            [del documentPickerWasCancelled:picker];
+        if ([realDelegate respondsToSelector:@selector(documentPickerWasCancelled:)]) {
+            [realDelegate documentPickerWasCancelled:picker];
         }
         if (completion) {
             completion();
@@ -826,7 +763,11 @@ static void UPEnsureDOCHooked(void) {
 
 %ctor {
     NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
-    if (!bundleID || [bundleID isEqualToString:@"com.apple.springboard"]) return;
+    if (!bundleID ||
+        [bundleID isEqualToString:@"com.apple.springboard"] ||
+        [bundleID isEqualToString:@"com.apple.backboardd"]) {
+        return;
+    }
     %init;
     if (objc_getClass("DOCConfiguration")) {
         UPEnsureDOCHooked();
