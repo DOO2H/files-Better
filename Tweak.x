@@ -6,13 +6,28 @@
 
 static char kOrigAsCopyKey;
 static char kProxyKey;
+static char kIsUploadPickerKey;
+static char kIsFolderOnlyPickerKey;
+static char kBypassChooserKey;
+static char kOriginalPickerKey;
 
-static NSArray<UTType *> *UPAllOpenUTTypes(void) {
-    return @[UTTypeItem, UTTypeFolder, UTTypeData, UTTypeContent];
+static BOOL gUPCreatingFolderPicker = NO;
+
+static NSArray<UTType *> *UPFileOnlyUTTypes(void) {
+    return @[UTTypeItem, UTTypeData, UTTypeContent];
 }
 
-static NSArray<NSString *> *UPAllOpenLegacyUTIs(void) {
-    return @[@"public.item", @"public.folder", @"public.data", @"public.content"];
+static NSArray<NSString *> *UPFileOnlyLegacyUTIs(void) {
+    return @[@"public.item", @"public.data", @"public.content"];
+}
+
+static NSArray<UTType *> *UPFolderOnlyUTTypes(void) {
+    return @[UTTypeFolder];
+}
+
+static UIDocumentPickerViewController *UPCallbackController(UIDocumentPickerViewController *controller) {
+    UIDocumentPickerViewController *orig = objc_getAssociatedObject(controller, &kOriginalPickerKey);
+    return orig ?: controller;
 }
 
 // MARK: - Unified Security Scopes Management
@@ -47,7 +62,6 @@ static void UPStoreRetainedScopeBatch(NSArray<NSURL *> *started) {
     NSMutableArray<NSArray<NSURL *> *> *batches = UPActiveScopeBatches();
     @synchronized (batches) {
         [batches addObject:[started copy]];
-        // الاحتفاظ بآخر 12 دفعة فعالة حتى لا تنقطع القراءة أثناء عمليات رفع متزامنة
         while (batches.count > 12) {
             UPStopSecurityScopes(batches.firstObject);
             [batches removeObjectAtIndex:0];
@@ -65,7 +79,6 @@ static void UPCleanOldTempBatches(void) {
     NSString *base = UPBaseTempPath();
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:base error:nil];
-    // حذف الملفات المؤقتة الأقدم من 24 ساعة فقط لحماية أي عملية رفع طويلة جارية
     NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-86400];
     for (NSString *name in items) {
         NSString *full = [base stringByAppendingPathComponent:name];
@@ -87,7 +100,7 @@ static NSURL *UPMakeBatchDirectory(NSError **outError) {
     return ok ? dirURL : nil;
 }
 
-// MARK: - File / Folder Operations (caller holds active security scopes)
+// MARK: - File / Folder Operations
 
 static BOOL UPURLIsRealDirectory(NSURL *url) {
     NSNumber *isDir = nil;
@@ -163,7 +176,6 @@ static NSURL *UPZipFolderToTemp(NSURL *folderURL, NSURL *batchDir, NSUInteger in
     __block NSError *innerError = nil;
     NSError *coordError = nil;
 
-    // مجلد فرعي مستقل لكل أرشيف لمنع تصادم أسماء المجلدات المتشابهة
     NSString *slotPath = [batchDir.path stringByAppendingPathComponent:[NSString stringWithFormat:@"%lu", (unsigned long)index]];
     NSURL *slotDir = [NSURL fileURLWithPath:slotPath isDirectory:YES];
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -210,7 +222,7 @@ static NSArray<NSURL *> *UPCollectFilesInFolder(NSURL *folderURL) {
     NSDirectoryEnumerator<NSURL *> *en =
         [fm enumeratorAtURL:folderURL
  includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsPackageKey]
-                    options:0 // يشمل الملفات المخفية مثل .htaccess و .env
+                    options:0
                errorHandler:^BOOL(NSURL *url, NSError *error) {
                    return YES;
                }];
@@ -297,7 +309,6 @@ static void UPPresentWhenReady(UIDocumentPickerViewController *controller,
     }
 
     if (host.presentedViewController == controller) {
-        // انتظار قصير للتأكد هل سيُغلق المنتقي تلقائياً أم ينتظر التفويض
         if (attemptsLeft > 10) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
@@ -326,20 +337,42 @@ static void UPPresentWhenReady(UIDocumentPickerViewController *controller,
     [host presentViewController:alert animated:YES completion:onPresented];
 }
 
+static void UPDeliverCancel(id<UIDocumentPickerDelegate> delegate,
+                            UIDocumentPickerViewController *controller) {
+    if (!delegate) return;
+    UIDocumentPickerViewController *cbController = UPCallbackController(controller);
+    void (^notify)(void) = ^{
+        if ([delegate respondsToSelector:@selector(documentPickerWasCancelled:)]) {
+            [delegate documentPickerWasCancelled:cbController];
+        }
+    };
+    if (cbController != controller && controller.presentingViewController && !controller.isBeingDismissed) {
+        [controller dismissViewControllerAnimated:YES completion:notify];
+    } else {
+        notify();
+    }
+}
+
 static void UPDeliverURLs(id<UIDocumentPickerDelegate> delegate,
                           UIDocumentPickerViewController *controller,
                           NSArray<NSURL *> *urls) {
     if (!delegate) return;
     if (urls.count == 0) {
-        if ([delegate respondsToSelector:@selector(documentPickerWasCancelled:)]) {
-            [delegate documentPickerWasCancelled:controller];
-        }
+        UPDeliverCancel(delegate, controller);
         return;
     }
-    if ([delegate respondsToSelector:@selector(documentPicker:didPickDocumentsAtURLs:)]) {
-        [delegate documentPicker:controller didPickDocumentsAtURLs:urls];
-    } else if ([delegate respondsToSelector:@selector(documentPicker:didPickDocumentAtURL:)]) {
-        [delegate documentPicker:controller didPickDocumentAtURL:urls.firstObject];
+    UIDocumentPickerViewController *cbController = UPCallbackController(controller);
+    void (^deliver)(void) = ^{
+        if ([delegate respondsToSelector:@selector(documentPicker:didPickDocumentsAtURLs:)]) {
+            [delegate documentPicker:cbController didPickDocumentsAtURLs:urls];
+        } else if ([delegate respondsToSelector:@selector(documentPicker:didPickDocumentAtURL:)]) {
+            [delegate documentPicker:cbController didPickDocumentAtURL:urls.firstObject];
+        }
+    };
+    if (cbController != controller && controller.presentingViewController && !controller.isBeingDismissed) {
+        [controller dismissViewControllerAnimated:YES completion:deliver];
+    } else {
+        deliver();
     }
 }
 
@@ -353,14 +386,10 @@ static void UPShowErrorAndCancel(UIDocumentPickerViewController *controller,
     [errAlert addAction:[UIAlertAction actionWithTitle:@"حسناً"
                                                  style:UIAlertActionStyleDefault
                                                handler:^(UIAlertAction *action) {
-        if ([real respondsToSelector:@selector(documentPickerWasCancelled:)]) {
-            [real documentPickerWasCancelled:controller];
-        }
+        UPDeliverCancel(real, controller);
     }]];
     UPPresentWhenReady(controller, errAlert, nil, ^{
-        if ([real respondsToSelector:@selector(documentPickerWasCancelled:)]) {
-            [real documentPickerWasCancelled:controller];
-        }
+        UPDeliverCancel(real, controller);
     }, 12);
 }
 
@@ -416,9 +445,7 @@ static void UPRunWithLoading(UIDocumentPickerViewController *controller,
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
-    if ([self.realDelegate respondsToSelector:@selector(documentPickerWasCancelled:)]) {
-        [self.realDelegate documentPickerWasCancelled:controller];
-    }
+    UPDeliverCancel(self.realDelegate, controller);
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentAtURL:(NSURL *)url {
@@ -440,7 +467,6 @@ static void UPRunWithLoading(UIDocumentPickerViewController *controller,
         return;
     }
 
-    // فتح صلاحيات القراءة مرة واحدة فوراً قبل العودة من الدالة أو عرض أي نافذة
     NSArray<NSURL *> *heldScopes = UPStartSecurityScopes(urls);
     BOOL origAsCopy = [objc_getAssociatedObject(controller, &kOrigAsCopyKey) boolValue];
     BOOL hasFolder = NO;
@@ -451,7 +477,6 @@ static void UPRunWithLoading(UIDocumentPickerViewController *controller,
         }
     }
 
-    // حالة الملفات فقط (بدون مجلدات)
     if (!hasFolder) {
         if (!origAsCopy) {
             UPStoreRetainedScopeBatch(heldScopes);
@@ -480,7 +505,6 @@ static void UPRunWithLoading(UIDocumentPickerViewController *controller,
         return;
     }
 
-    // حالة اختيار مجلد (أو مجلد مع ملفات)
     UIAlertController *sheet =
         [UIAlertController alertControllerWithTitle:@"تم اختيار مجلد"
                                             message:@"اختر طريقة الإرسال مع الحفاظ على سلامة الملفات:"
@@ -585,9 +609,7 @@ static void UPRunWithLoading(UIDocumentPickerViewController *controller,
                                               style:UIAlertActionStyleCancel
                                             handler:^(UIAlertAction *action) {
         UPStopSecurityScopes(heldScopes);
-        if ([real respondsToSelector:@selector(documentPickerWasCancelled:)]) {
-            [real documentPickerWasCancelled:strongController];
-        }
+        UPDeliverCancel(real, strongController);
     }]];
 
     UPPresentWhenReady(strongController, sheet, nil, ^{
@@ -602,7 +624,6 @@ static void UPRunWithLoading(UIDocumentPickerViewController *controller,
 
 @interface DOCConfiguration : NSObject
 @property (nonatomic, copy) NSArray<UTType *> *excludedContentTypes;
-@property (nonatomic, assign) BOOL allowsPickingMultipleItems;
 @end
 
 %group DOCGroup
@@ -610,9 +631,6 @@ static void UPRunWithLoading(UIDocumentPickerViewController *controller,
 %hook DOCConfiguration
 - (void)setExcludedContentTypes:(NSArray<UTType *> *)types {
     %orig(@[]);
-}
-- (void)setAllowsPickingMultipleItems:(BOOL)allows {
-    %orig(YES);
 }
 %end
 
@@ -633,28 +651,51 @@ static void UPEnsureDOCHooked(void) {
     });
 }
 
-// MARK: - UIDocumentPickerViewController Hook
+// MARK: - UIDocumentPickerViewController Hooks
 
 %hook UIDocumentPickerViewController
 
 - (instancetype)initForOpeningContentTypes:(NSArray<UTType *> *)contentTypes asCopy:(BOOL)asCopy {
     UPEnsureDOCHooked();
-    self = %orig(UPAllOpenUTTypes(), NO);
+    if (gUPCreatingFolderPicker) {
+        self = %orig(UPFolderOnlyUTTypes(), NO);
+        if (self) {
+            objc_setAssociatedObject(self, &kIsFolderOnlyPickerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, &kBypassChooserKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            self.allowsMultipleSelection = NO;
+            if ([self respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
+                self.shouldShowFileExtensions = YES;
+            }
+        }
+        return self;
+    }
+    self = %orig(UPFileOnlyUTTypes(), NO);
     if (self) {
+        objc_setAssociatedObject(self, &kIsUploadPickerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(self, &kOrigAsCopyKey, @(asCopy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         self.allowsMultipleSelection = YES;
+        if ([self respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
+            self.shouldShowFileExtensions = YES;
+        }
     }
     return self;
 }
 
 - (instancetype)initForOpeningContentTypes:(NSArray<UTType *> *)contentTypes {
     UPEnsureDOCHooked();
-    self = %orig(UPAllOpenUTTypes());
+    if (gUPCreatingFolderPicker) {
+        return [self initForOpeningContentTypes:UPFolderOnlyUTTypes() asCopy:NO];
+    }
+    self = %orig(UPFileOnlyUTTypes());
     if (self) {
+        objc_setAssociatedObject(self, &kIsUploadPickerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (!objc_getAssociatedObject(self, &kOrigAsCopyKey)) {
             objc_setAssociatedObject(self, &kOrigAsCopyKey, @(NO), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         self.allowsMultipleSelection = YES;
+        if ([self respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
+            self.shouldShowFileExtensions = YES;
+        }
     }
     return self;
 }
@@ -662,11 +703,15 @@ static void UPEnsureDOCHooked(void) {
 - (instancetype)initWithDocumentTypes:(NSArray<NSString *> *)allowedUTIs inMode:(UIDocumentPickerMode)mode {
     if (mode == UIDocumentPickerModeImport || mode == UIDocumentPickerModeOpen) {
         UPEnsureDOCHooked();
-        self = %orig(UPAllOpenLegacyUTIs(), UIDocumentPickerModeOpen);
+        self = %orig(UPFileOnlyLegacyUTIs(), UIDocumentPickerModeOpen);
         if (self) {
+            objc_setAssociatedObject(self, &kIsUploadPickerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             BOOL wasCopy = (mode == UIDocumentPickerModeImport);
             objc_setAssociatedObject(self, &kOrigAsCopyKey, @(wasCopy), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             self.allowsMultipleSelection = YES;
+            if ([self respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
+                self.shouldShowFileExtensions = YES;
+            }
         }
         return self;
     }
@@ -674,7 +719,15 @@ static void UPEnsureDOCHooked(void) {
 }
 
 - (void)setAllowsMultipleSelection:(BOOL)allowsMultipleSelection {
-    %orig(YES);
+    if ([objc_getAssociatedObject(self, &kIsFolderOnlyPickerKey) boolValue]) {
+        %orig(NO);
+        return;
+    }
+    if ([objc_getAssociatedObject(self, &kIsUploadPickerKey) boolValue]) {
+        %orig(YES);
+        return;
+    }
+    %orig(allowsMultipleSelection);
 }
 
 - (void)setDelegate:(id<UIDocumentPickerDelegate>)delegate {
@@ -691,6 +744,82 @@ static void UPEnsureDOCHooked(void) {
     proxy.realDelegate = delegate;
     objc_setAssociatedObject(self, &kProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     %orig((id<UIDocumentPickerDelegate>)proxy);
+}
+
+%end
+
+// MARK: - Mode Chooser Before Presenting Picker
+
+%hook UIViewController
+
+- (void)presentViewController:(UIViewController *)viewControllerToPresent
+                     animated:(BOOL)flag
+                   completion:(void (^)(void))completion {
+    if (![viewControllerToPresent isKindOfClass:[UIDocumentPickerViewController class]]) {
+        %orig;
+        return;
+    }
+
+    UIDocumentPickerViewController *picker = (UIDocumentPickerViewController *)viewControllerToPresent;
+    BOOL isUpload = [objc_getAssociatedObject(picker, &kIsUploadPickerKey) boolValue];
+    BOOL bypass = [objc_getAssociatedObject(picker, &kBypassChooserKey) boolValue];
+
+    if (!isUpload || bypass) {
+        %orig;
+        return;
+    }
+
+    objc_setAssociatedObject(picker, &kBypassChooserKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    UIViewController *presenter = self;
+    UIAlertController *chooser =
+        [UIAlertController alertControllerWithTitle:@"UnrestrictedPicker"
+                                            message:@"اختر ما تريد تحديده (iOS يفصل وضع الملفات عن وضع المجلدات):"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+
+    [chooser addAction:[UIAlertAction actionWithTitle:@"ملفات (كل الصيغ + تحديد متعدد)"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *action) {
+        [presenter presentViewController:picker animated:flag completion:completion];
+    }]];
+
+    [chooser addAction:[UIAlertAction actionWithTitle:@"مجلد كامل (يظهر زر فتح / Open)"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *action) {
+        gUPCreatingFolderPicker = YES;
+        UIDocumentPickerViewController *folderPicker =
+            [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:UPFolderOnlyUTTypes() asCopy:NO];
+        gUPCreatingFolderPicker = NO;
+
+        NSNumber *origAsCopy = objc_getAssociatedObject(picker, &kOrigAsCopyKey) ?: @(NO);
+        objc_setAssociatedObject(folderPicker, &kOrigAsCopyKey, origAsCopy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(folderPicker, &kOriginalPickerKey, picker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(folderPicker, &kBypassChooserKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        folderPicker.delegate = picker.delegate;
+        if (picker.directoryURL) {
+            folderPicker.directoryURL = picker.directoryURL;
+        }
+        if ([folderPicker respondsToSelector:@selector(setShouldShowFileExtensions:)]) {
+            folderPicker.shouldShowFileExtensions = YES;
+        }
+
+        [presenter presentViewController:folderPicker animated:flag completion:completion];
+    }]];
+
+    [chooser addAction:[UIAlertAction actionWithTitle:@"إلغاء"
+                                                style:UIAlertActionStyleCancel
+                                              handler:^(UIAlertAction *action) {
+        id<UIDocumentPickerDelegate> del = picker.delegate;
+        if ([del respondsToSelector:@selector(documentPickerWasCancelled:)]) {
+            [del documentPickerWasCancelled:picker];
+        }
+        if (completion) {
+            completion();
+        }
+    }]];
+
+    %orig(chooser, YES, nil);
 }
 
 %end
