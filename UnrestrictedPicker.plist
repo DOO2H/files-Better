@@ -1,18 +1,27 @@
-{
-  Filter = {
-    Mode = Any;
-    Bundles = (
-      "com.apple.UIKit",
-      "com.apple.UIKitCore",
-      "com.apple.mobilesafari",
-      "com.apple.SafariViewService",
-      "com.apple.DocumentsApp",
-      "com.google.chrome.ios",
-      "com.brave.ios.browser",
-      "org.mozilla.ios.Firefox",
-      "com.microsoft.msedge",
-      "ph.telegra.Telegraph",
-      "net.whatsapp.WhatsApp"
-    );
-  };
-}
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Filter</key>
+	<dict>
+		<key>Mode</key>
+		<string>Any</string>
+		<key>Bundles</key>
+		<array>
+			<string>com.apple.UIKit</string>
+			<string>com.apple.UIKitCore</string>
+			<string>com.apple.DocumentManager</string>
+			<string>com.apple.DocumentManagerCore</string>
+			<string>com.apple.DocumentManagerUICore</string>
+			<string>com.apple.DocumentManager.Service</string>
+			<string>com.apple.DocumentsApp</string>
+			<string>com.apple.FileProvider.LocalStorage</string>
+			<string>com.apple.CloudDocs.iCloudDriveFileProvider</string>
+			<string>com.apple.CloudDocs.MobileDocumentsFileProvider</string>
+			<string>com.apple.CloudDocs.MobileDocumentsFileProviderManaged</string>
+			<string>com.apple.mobilesafari</string>
+			<string>com.apple.SafariViewService</string>
+		</array>
+	</dict>
+</dict>
+</plist>
