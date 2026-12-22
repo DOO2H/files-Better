@@ -1,8 +1,8 @@
 Package: com.custom.unrestrictedpicker
 Name: UnrestrictedPicker
-Version: 1.2.0
+Version: 3.1.0
 Architecture: iphoneos-arm
-Description: Unlock all file types, multi-selection, and safe folder uploading in native iOS document picker.
+Description: System-wide unrestricted file types, hidden dotfiles browser (.github/workflows), multi-selection, and safe folder uploading for iOS.
 Maintainer: Developer
 Author: Developer
 Section: Tweaks
