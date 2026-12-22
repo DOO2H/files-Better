@@ -1,1 +1,18 @@
-{ Filter = { Bundles = ( "com.apple.UIKit" ); }; }
+{
+  Filter = {
+    Mode = Any;
+    Bundles = (
+      "com.apple.UIKit",
+      "com.apple.UIKitCore",
+      "com.apple.mobilesafari",
+      "com.apple.SafariViewService",
+      "com.apple.DocumentsApp",
+      "com.google.chrome.ios",
+      "com.brave.ios.browser",
+      "org.mozilla.ios.Firefox",
+      "com.microsoft.msedge",
+      "ph.telegra.Telegraph",
+      "net.whatsapp.WhatsApp"
+    );
+  };
+}
