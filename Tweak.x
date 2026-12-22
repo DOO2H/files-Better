@@ -1414,6 +1414,46 @@ static void UPRunWithLoadingOnVC(UIViewController *presenterVC,
 
 @end
 
+static void UPPresentHiddenBrowserAttempt(UIDocumentPickerViewController *pickerController,
+                                          UIViewController *savedPresenter,
+                                          id<UIDocumentPickerDelegate> realDelegate,
+                                          UIDocumentPickerViewController *origPicker,
+                                          NSArray<NSURL *> *heldScopes,
+                                          UINavigationController *nav,
+                                          int attemptsLeft) {
+    if (attemptsLeft <= 0) {
+        UPStopSecurityScopes(heldScopes);
+        UPCallDelegateCancelDirect(realDelegate, origPicker);
+        return;
+    }
+    UIViewController *host = UPFindHostViewController(pickerController, savedPresenter);
+    if (!host || !host.viewIfLoaded || !host.viewIfLoaded.window ||
+        pickerController.isBeingDismissed || host.presentedViewController == pickerController) {
+        id<UIViewControllerTransitionCoordinator> tc = pickerController.transitionCoordinator ?: host.transitionCoordinator;
+        if (tc) {
+            [tc animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    UPPresentHiddenBrowserAttempt(pickerController, savedPresenter, realDelegate, origPicker, heldScopes, nav, attemptsLeft - 1);
+                });
+            }];
+            return;
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UPPresentHiddenBrowserAttempt(pickerController, savedPresenter, realDelegate, origPicker, heldScopes, nav, attemptsLeft - 1);
+        });
+        return;
+    }
+    if (host.presentedViewController) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UPPresentHiddenBrowserAttempt(pickerController, savedPresenter, realDelegate, origPicker, heldScopes, nav, attemptsLeft - 1);
+        });
+        return;
+    }
+    [host presentViewController:nav animated:YES completion:nil];
+}
+
 static void UPPresentHiddenBrowser(UIDocumentPickerViewController *pickerController,
                                    UIViewController *savedPresenter,
                                    id<UIDocumentPickerDelegate> realDelegate,
@@ -1437,49 +1477,7 @@ static void UPPresentHiddenBrowser(UIDocumentPickerViewController *pickerControl
     nav.presentationController.delegate = session;
     session.navController = nav;
 
-    void (^presentNav)(int) = nil;
-    __block void (^weakPresentNav)(int);
-    __block void (^strongPresentNav)(int);
-
-    strongPresentNav = ^(int attemptsLeft) {
-        if (attemptsLeft <= 0) {
-            UPStopSecurityScopes(heldScopes);
-            UPCallDelegateCancelDirect(realDelegate, origPicker);
-            strongPresentNav = nil;
-            return;
-        }
-        UIViewController *host = UPFindHostViewController(pickerController, savedPresenter);
-        if (!host || !host.viewIfLoaded || !host.viewIfLoaded.window ||
-            pickerController.isBeingDismissed || host.presentedViewController == pickerController) {
-            id<UIViewControllerTransitionCoordinator> tc = pickerController.transitionCoordinator ?: host.transitionCoordinator;
-            if (tc) {
-                [tc animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        weakPresentNav(attemptsLeft - 1);
-                    });
-                }];
-                return;
-            }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                weakPresentNav(attemptsLeft - 1);
-            });
-            return;
-        }
-        if (host.presentedViewController) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                weakPresentNav(attemptsLeft - 1);
-            });
-            return;
-        }
-        [host presentViewController:nav animated:YES completion:^{
-            strongPresentNav = nil;
-        }];
-    };
-    weakPresentNav = strongPresentNav;
-    presentNav = strongPresentNav;
-    presentNav(25);
+    UPPresentHiddenBrowserAttempt(pickerController, savedPresenter, realDelegate, origPicker, heldScopes, nav, 30);
 }
 
 // MARK: - Delegate Proxy
@@ -1847,9 +1845,9 @@ static BOOL UPMethodIsVoidObjSetter(Class cls, SEL sel) {
 %end
 
 %hook NSURL
-- (BOOL)getResourceValue:(out id _Nullable * _Nonnull)value
+- (BOOL)getResourceValue:(id __autoreleasing *)value
                   forKey:(NSURLResourceKey)key
-                   error:(out NSError * _Nullable * _Nullable)error {
+                   error:(NSError * __autoreleasing *)error {
     BOOL ok = %orig;
     if (!ok || !gUPEnableHiddenFileHooks || !value || !key || !self.isFileURL) {
         return ok;
