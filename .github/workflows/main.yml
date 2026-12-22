@@ -46,7 +46,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential git curl ca-certificates perl jq \
             fakeroot dpkg xz-utils zstd bzip2 gzip unzip rsync \
-            pkg-config libssl-dev libplist-dev \
+            pkg-config libssl-dev libplist-dev zlib1g-dev \
             libxml2 libz3-4 libtinfo5 libncurses5 zlib1g libstdc++6
 
       - name: Setup Theos, Linux toolchain, and SDK
@@ -139,7 +139,8 @@ jobs:
               | grep -iE 'linux.*x86_64|x86_64.*linux' | head -n1 || true)
             if [ -n "$LDID_URL" ] && curl -fL -o "$RUNNER_TEMP/ldid" "$LDID_URL"; then
               sudo install -m 0755 "$RUNNER_TEMP/ldid" /usr/local/bin/ldid
-              if ldd /usr/local/bin/ldid 2>/dev/null | grep -q 'not found'; then
+              LDID_LDD=$(ldd /usr/local/bin/ldid 2>/dev/null || true)
+              if grep -q 'not found' <<<"$LDID_LDD"; then
                 sudo rm -f /usr/local/bin/ldid
               fi
             fi
@@ -179,9 +180,10 @@ jobs:
           test -f "$DEB"
           echo "Package: $DEB"
           dpkg-deb --info "$DEB"
-          dpkg-deb --contents "$DEB"
-          dpkg-deb --contents "$DEB" | grep -q "UnrestrictedPicker.dylib"
-          dpkg-deb --contents "$DEB" | grep -q "UnrestrictedPicker.plist"
+          CONTENTS=$(dpkg-deb --contents "$DEB")
+          echo "$CONTENTS"
+          grep -q "UnrestrictedPicker.dylib" <<<"$CONTENTS"
+          grep -q "UnrestrictedPicker.plist" <<<"$CONTENTS"
           DYLIB=$(find .theos/obj -name "UnrestrictedPicker.dylib" | head -n1)
           test -f "$DYLIB"
           file "$DYLIB"
