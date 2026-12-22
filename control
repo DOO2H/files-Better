@@ -1,9 +1,9 @@
 Package: com.custom.unrestrictedpicker
 Name: UnrestrictedPicker
-Version: 1.0.1
+Version: 1.1.0
 Architecture: iphoneos-arm
-Description: Unlock all file types, multi-selection, and safe folder uploading in UIDocumentPickerViewController on Dopamine Rootless.
+Description: Unlock all file types, multi-selection, and safe folder uploading in native iOS document picker.
 Maintainer: Developer
 Author: Developer
 Section: Tweaks
-Depends: mobilesubstrate | ellekit, firmware (>= 15.0)
+Depends: ellekit | mobilesubstrate, firmware (>= 15.0)
