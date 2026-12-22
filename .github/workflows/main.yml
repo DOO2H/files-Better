@@ -25,7 +25,7 @@ jobs:
           done
           echo "OK: all required files exist."
 
-      - name: Clean line endings and BOM
+      - name: Clean line endings, BOM, and validate plist XML
         run: |
           for f in Makefile control UnrestrictedPicker.plist Tweak.x; do
             tmp=$(mktemp)
@@ -33,12 +33,8 @@ jobs:
             mv "$tmp" "$f"
           done
           [ -z "$(tail -c1 control)" ] || echo "" >> control
-          echo "=== Makefile ==="
-          cat -etv Makefile
-          echo "=== control ==="
+          python3 -c 'import plistlib; data = plistlib.load(open("UnrestrictedPicker.plist", "rb")); b = data["Filter"]["Bundles"]; assert data["Filter"].get("Mode") == "Any"; assert "com.apple.DocumentsApp" in b; assert "com.apple.FileProvider.LocalStorage" in b; print("OK plist:", data)'
           cat control
-          echo "=== UnrestrictedPicker.plist ==="
-          cat UnrestrictedPicker.plist
 
       - name: Install build dependencies
         run: |
@@ -82,9 +78,6 @@ jobs:
           done
 
           URLS=$(printf '%s\n' "$URLS" | sed '/^$/d' | awk '!seen[$0]++')
-          echo "=== Toolchain candidates ==="
-          echo "$URLS"
-
           INSTALLED=0
           for URL in $URLS; do
             NAME=$(basename "${URL%%\?*}")
@@ -92,7 +85,6 @@ jobs:
             EXTRACT="$RUNNER_TEMP/tc_extract"
             echo "Trying: $URL"
             if ! curl -fL --retry 2 --connect-timeout 20 -o "$ARCHIVE" "$URL"; then
-              echo "Skip: download failed for $NAME"
               continue
             fi
             rm -rf "$EXTRACT" && mkdir -p "$EXTRACT"
@@ -102,18 +94,11 @@ jobs:
               *)          tar -xf "$ARCHIVE" -C "$EXTRACT" || continue ;;
             esac
             CLANG_PATH=$(find "$EXTRACT" -path '*/bin/clang' \( -type f -o -type l \) | head -n1 || true)
-            if [ -z "$CLANG_PATH" ]; then
-              echo "Skip: no bin/clang in $NAME"
-              continue
-            fi
+            [ -n "$CLANG_PATH" ] || continue
             TC_ROOT=$(dirname "$(dirname "$CLANG_PATH")")
             LINKER_PATH=$(find "$TC_ROOT/bin" -maxdepth 1 \( -name 'ld' -o -name 'ld64' -o -name '*-ld' -o -name '*-ld64' -o -name 'ld.lld' \) | head -n1 || true)
-            if [ -z "$LINKER_PATH" ]; then
-              echo "Skip: no linker in $NAME"
-              continue
-            fi
+            [ -n "$LINKER_PATH" ] || continue
             if ! "$TC_ROOT/bin/clang" --version >/dev/null 2>&1; then
-              echo "Skip: clang failed to run in $NAME"
               ldd "$TC_ROOT/bin/clang" || true
               continue
             fi
@@ -124,13 +109,8 @@ jobs:
             break
           done
 
-          if [ "$INSTALLED" -ne 1 ]; then
-            echo "::error::No working Linux iOS toolchain could be installed."
-            exit 1
-          fi
-
+          [ "$INSTALLED" -eq 1 ] || { echo "::error::No working Linux iOS toolchain installed."; exit 1; }
           "$TC_DEST/bin/clang" --version
-          ls -la "$TC_DEST/bin/" | head -n 30 || true
 
           if [ ! -x "$TC_DEST/bin/ldid" ] && ! command -v ldid >/dev/null 2>&1; then
             LDID_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
@@ -140,13 +120,10 @@ jobs:
             if [ -n "$LDID_URL" ] && curl -fL -o "$RUNNER_TEMP/ldid" "$LDID_URL"; then
               sudo install -m 0755 "$RUNNER_TEMP/ldid" /usr/local/bin/ldid
               LDID_LDD=$(ldd /usr/local/bin/ldid 2>/dev/null || true)
-              if grep -q 'not found' <<<"$LDID_LDD"; then
-                sudo rm -f /usr/local/bin/ldid
-              fi
+              grep -q 'not found' <<<"$LDID_LDD" && sudo rm -f /usr/local/bin/ldid
             fi
           fi
           if [ ! -x "$TC_DEST/bin/ldid" ] && ! command -v ldid >/dev/null 2>&1; then
-            echo "Building ldid from source..."
             git clone --depth=1 https://github.com/ProcursusTeam/ldid.git "$RUNNER_TEMP/ldid-src"
             make -C "$RUNNER_TEMP/ldid-src"
             if [ -f "$RUNNER_TEMP/ldid-src/ldid" ]; then
@@ -174,26 +151,82 @@ jobs:
           make clean || true
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless messages=yes
 
-      - name: Verify DEB and architectures
+      - name: Strict Verify Shipped DEB (paths, metadata, slices, signature)
         run: |
           DEB=$(ls packages/*.deb | head -n1)
           test -f "$DEB"
           echo "Package: $DEB"
           dpkg-deb --info "$DEB"
+
+          PKG_NAME=$(dpkg-deb --field "$DEB" Package)
+          PKG_VER=$(dpkg-deb --field "$DEB" Version)
+          PKG_ARCH=$(dpkg-deb --field "$DEB" Architecture)
+          test "$PKG_NAME" = "com.custom.unrestrictedpicker" || { echo "::error::Unexpected Package: $PKG_NAME"; exit 1; }
+          test "$PKG_VER" = "3.1.0" || { echo "::error::Unexpected Version: $PKG_VER"; exit 1; }
+          test "$PKG_ARCH" = "iphoneos-arm64" || { echo "::error::Expected rootless arch iphoneos-arm64, got: $PKG_ARCH"; exit 1; }
+
           CONTENTS=$(dpkg-deb --contents "$DEB")
           echo "$CONTENTS"
-          grep -q "UnrestrictedPicker.dylib" <<<"$CONTENTS"
-          grep -q "UnrestrictedPicker.plist" <<<"$CONTENTS"
-          DYLIB=$(find .theos/obj -name "UnrestrictedPicker.dylib" | head -n1)
-          test -f "$DYLIB"
-          file "$DYLIB"
-          LIPO=$(find "$THEOS/toolchain/linux/iphone" -name "*lipo" \( -type f -o -type l \) 2>/dev/null | head -n1 || true)
-          if [ -n "$LIPO" ]; then
-            "$LIPO" -info "$DYLIB"
+          grep -q "var/jb/Library/MobileSubstrate/DynamicLibraries/UnrestrictedPicker.dylib" <<<"$CONTENTS"
+          grep -q "var/jb/Library/MobileSubstrate/DynamicLibraries/UnrestrictedPicker.plist" <<<"$CONTENTS"
+          if grep -qE '\.DS_Store|/\._' <<<"$CONTENTS"; then
+            echo "::error::Unexpected macOS metadata files found inside DEB."
+            exit 1
           fi
+
+          UNPACK="$RUNNER_TEMP/deb_check"
+          rm -rf "$UNPACK" && mkdir -p "$UNPACK"
+          dpkg-deb -x "$DEB" "$UNPACK"
+          DYLIB="$UNPACK/var/jb/Library/MobileSubstrate/DynamicLibraries/UnrestrictedPicker.dylib"
+          PLIST="$UNPACK/var/jb/Library/MobileSubstrate/DynamicLibraries/UnrestrictedPicker.plist"
+          test -f "$DYLIB"
+          test -f "$PLIST"
+          python3 -c 'import plistlib; d = plistlib.load(open("'"$PLIST"'", "rb")); b = d["Filter"]["Bundles"]; assert d["Filter"]["Mode"] == "Any"; assert "com.apple.DocumentsApp" in b; assert "com.apple.FileProvider.LocalStorage" in b; print("OK shipped plist")'
+          file "$DYLIB"
+
+          LIPO=$(find "$THEOS/toolchain/linux/iphone" \( -name "*lipo" -o -name "llvm-lipo" \) \( -type f -o -type l \) 2>/dev/null | head -n1 || true)
+          if [ -z "$LIPO" ]; then
+            echo "::error::lipo not found in toolchain; cannot verify arm64/arm64e slices."
+            exit 1
+          fi
+          INFO=$("$LIPO" -info "$DYLIB")
+          echo "Lipo: $INFO"
+          grep -qw "arm64" <<<"$INFO" || { echo "::error::Missing arm64 slice"; exit 1; }
+          grep -qw "arm64e" <<<"$INFO" || { echo "::error::Missing arm64e slice"; exit 1; }
+
+          SIG_OK=0
+          LDID_BIN=$(command -v ldid || echo "$THEOS/toolchain/linux/iphone/bin/ldid")
+          if [ -x "$LDID_BIN" ]; then
+            LDID_OUT=$("$LDID_BIN" -h "$DYLIB" 2>&1 || true)
+            echo "=== ldid -h ==="
+            echo "$LDID_OUT"
+            if grep -qiE 'CodeDirectory|Signature|CDHash|Hash|flags=' <<<"$LDID_OUT"; then
+              SIG_OK=1
+            fi
+          fi
+          OTOOL=$(find "$THEOS/toolchain/linux/iphone" \( -name "*otool" -o -name "llvm-otool" \) \( -type f -o -type l \) 2>/dev/null | head -n1 || true)
+          if [ -n "$OTOOL" ]; then
+            LC_COUNT=$("$OTOOL" -arch all -l "$DYLIB" 2>/dev/null | grep -c "LC_CODE_SIGNATURE" || true)
+            if [ -z "$LC_COUNT" ] || [ "$LC_COUNT" -eq 0 ]; then
+              LC_COUNT=$("$OTOOL" -l "$DYLIB" 2>/dev/null | grep -c "LC_CODE_SIGNATURE" || true)
+            fi
+            [ -n "$LC_COUNT" ] || LC_COUNT=0
+            echo "LC_CODE_SIGNATURE count: $LC_COUNT"
+            if [ "$LC_COUNT" -ge 2 ]; then
+              SIG_OK=1
+            else
+              echo "::error::Expected LC_CODE_SIGNATURE in both arm64 and arm64e slices, found $LC_COUNT."
+              exit 1
+            fi
+          fi
+          if [ "$SIG_OK" -ne 1 ]; then
+            echo "::error::Could not confirm valid code signature on UnrestrictedPicker.dylib."
+            exit 1
+          fi
+          echo "OK: DEB metadata, rootless layout, arm64/arm64e slices, and code signature verified."
 
       - name: Upload DEB Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UnrestrictedPicker-rootless-deb
+          name: UnrestrictedPicker-3.1.0-rootless-deb
           path: packages/*.deb
