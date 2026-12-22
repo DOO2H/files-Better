@@ -13,12 +13,53 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Ensure trailing newline in control file
+      - name: Inspect repository files
         run: |
-          if [ -n "$(tail -c1 control)" ]; then
-            echo "" >> control
-          fi
+          python3 - <<'PY'
+          import os, sys
+
+          print("=== Exact root filenames (repr) ===")
+          entries = sorted(e for e in os.listdir(".") if e != ".git")
+          for e in entries:
+              print(" ", repr(e))
+
+          print("=== All repo files (depth <= 3) ===")
+          for root, dirs, files in os.walk("."):
+              dirs[:] = sorted(d for d in dirs if d not in (".git", ".theos", "packages"))
+              if root.count(os.sep) > 3:
+                  dirs[:] = []
+                  continue
+              for f in sorted(files):
+                  print(" ", repr(os.path.join(root, f)))
+
+          required = ["Tweak.x", "Makefile", "control", "UnrestrictedPicker.plist"]
+          missing = [name for name in required if name not in entries]
+          if missing:
+              print(f"::error::Missing exact filename(s) in root: {missing}")
+              sys.exit(1)
+          print("OK: All required files found with exact case in repository root.")
+          PY
+
+      - name: Normalize line endings and BOM
+        run: |
+          python3 - <<'PY'
+          for path in ("Makefile", "control", "UnrestrictedPicker.plist", "Tweak.x"):
+              with open(path, "rb") as f:
+                  data = f.read()
+              if data.startswith(b"\xef\xbb\xbf"):
+                  data = data[3:]
+              data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+              if path == "control" and not data.endswith(b"\n"):
+                  data += b"\n"
+              with open(path, "wb") as f:
+                  f.write(data)
+          PY
+          echo "=== Makefile (special chars) ==="
+          cat -etv Makefile
+          echo "=== control ==="
           cat control
+          echo "=== UnrestrictedPicker.plist ==="
+          cat UnrestrictedPicker.plist
 
       - name: Install build dependencies
         run: |
@@ -30,6 +71,10 @@ jobs:
           THEOS_DIR="$RUNNER_TEMP/theos"
           echo "THEOS=$THEOS_DIR" >> "$GITHUB_ENV"
           git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS_DIR"
+          git -C "$THEOS_DIR" submodule status || true
+          echo "=== Theos vendor/logos check ==="
+          ls -la "$THEOS_DIR/vendor/" || true
+          ls -la "$THEOS_DIR/vendor/logos/bin/" || true
           git clone --depth=1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks"
           mkdir -p "$THEOS_DIR/sdks"
           if [ -d "$RUNNER_TEMP/sdks/iPhoneOS16.5.sdk" ]; then
@@ -42,7 +87,10 @@ jobs:
 
       - name: Build Rootless DEB
         run: |
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          which make
+          make --version
+          make clean || true
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless messages=yes
 
       - name: Verify DEB and dylib architectures
         run: |
@@ -51,9 +99,13 @@ jobs:
           echo "Package: $DEB"
           dpkg-deb --info "$DEB"
           dpkg-deb --contents "$DEB"
-          DYLIB=$(find .theos/obj -name "UnrestrictedPicker.dylib" | head -n1)
-          test -f "$DYLIB"
-          lipo -info "$DYLIB"
+          if [ -f ".theos/obj/UnrestrictedPicker.dylib" ]; then
+            lipo -info ".theos/obj/UnrestrictedPicker.dylib"
+          else
+            DYLIB=$(find .theos/obj -name "UnrestrictedPicker.dylib" | head -n1)
+            test -f "$DYLIB"
+            lipo -info "$DYLIB"
+          fi
 
       - name: Upload DEB Artifact
         uses: actions/upload-artifact@v4
