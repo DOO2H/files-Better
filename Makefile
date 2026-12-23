@@ -7,6 +7,6 @@ TWEAK_NAME = UnrestrictedPicker
 
 UnrestrictedPicker_FILES = Tweak.x
 UnrestrictedPicker_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
-UnrestrictedPicker_FRAMEWORKS = UIKit Foundation UniformTypeIdentifiers
+UnrestrictedPicker_FRAMEWORKS = UIKit Foundation UniformTypeIdentifiers Security
 
 include $(THEOS_MAKE_PATH)/tweak.mk
