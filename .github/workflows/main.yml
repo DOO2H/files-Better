@@ -19,20 +19,38 @@ jobs:
           ls -1A
           for f in Tweak.x Makefile control UnrestrictedPicker.plist; do
             if ! ls -1 | grep -Fxq "$f"; then
-              echo "::error::Missing exact file in root: $f"
+              echo "::error::Missing exact file in root: $f (Linux is case-sensitive)"
               exit 1
             fi
           done
           echo "OK: all required files exist."
 
-      - name: Clean line endings, BOM, and validate plist XML
+      - name: Clean line endings, BOM, read version, and validate plist XML
         run: |
-          for f in Makefile control UnrestrictedPicker.plist Tweak.x; do
+          shopt -s nullglob
+          for f in Makefile control UnrestrictedPicker.plist *.x *.xm *.m *.h; do
+            [ -f "$f" ] || continue
             tmp=$(mktemp)
             sed '1s/^\xEF\xBB\xBF//' "$f" | tr -d '\r' > "$tmp"
             mv "$tmp" "$f"
           done
+
           [ -z "$(tail -c1 control)" ] || echo "" >> control
+
+          EXPECTED_VER=$(awk '/^Version:/{sub(/^Version:[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit}' control)
+          if [ -z "$EXPECTED_VER" ]; then
+            echo "::error::Missing Version field in control file."
+            exit 1
+          fi
+          echo "EXPECTED_VER=$EXPECTED_VER" >> "$GITHUB_ENV"
+          echo "Detected version from control: $EXPECTED_VER"
+
+          if grep -qE 'SecItem(Add|CopyMatching|Update|Delete)' *.x *.m 2>/dev/null; then
+            if ! grep -q 'Security' Makefile; then
+              echo "::warning::Keychain API (SecItem*) detected, make sure 'Security' is in UnrestrictedPicker_FRAMEWORKS in Makefile."
+            fi
+          fi
+
           python3 -c 'import plistlib; data = plistlib.load(open("UnrestrictedPicker.plist", "rb")); b = data["Filter"]["Bundles"]; assert data["Filter"].get("Mode") == "Any"; assert "com.apple.DocumentsApp" in b; assert "com.apple.FileProvider.LocalStorage" in b; print("OK plist:", data)'
           cat control
 
@@ -158,12 +176,12 @@ jobs:
           echo "Package: $DEB"
           dpkg-deb --info "$DEB"
 
-          PKG_NAME=$(dpkg-deb --field "$DEB" Package)
-          PKG_VER=$(dpkg-deb --field "$DEB" Version)
-          PKG_ARCH=$(dpkg-deb --field "$DEB" Architecture)
-          test "$PKG_NAME" = "com.custom.unrestrictedpicker" || { echo "::error::Unexpected Package: $PKG_NAME"; exit 1; }
-          test "$PKG_VER" = "3.1.0" || { echo "::error::Unexpected Version: $PKG_VER"; exit 1; }
-          test "$PKG_ARCH" = "iphoneos-arm64" || { echo "::error::Expected rootless arch iphoneos-arm64, got: $PKG_ARCH"; exit 1; }
+          DEB_NAME=$(dpkg-deb --field "$DEB" Package)
+          DEB_VER=$(dpkg-deb --field "$DEB" Version)
+          DEB_ARCH=$(dpkg-deb --field "$DEB" Architecture)
+          test "$DEB_NAME" = "com.custom.unrestrictedpicker" || { echo "::error::Unexpected Package: $DEB_NAME"; exit 1; }
+          test "$DEB_VER" = "$EXPECTED_VER" || { echo "::error::Unexpected Version: $DEB_VER (expected $EXPECTED_VER)"; exit 1; }
+          test "$DEB_ARCH" = "iphoneos-arm64" || { echo "::error::Expected rootless arch iphoneos-arm64, got: $DEB_ARCH"; exit 1; }
 
           CONTENTS=$(dpkg-deb --contents "$DEB")
           echo "$CONTENTS"
@@ -228,5 +246,5 @@ jobs:
       - name: Upload DEB Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UnrestrictedPicker-3.1.0-rootless-deb
+          name: UnrestrictedPicker-${{ env.EXPECTED_VER }}-rootless-deb
           path: packages/*.deb
