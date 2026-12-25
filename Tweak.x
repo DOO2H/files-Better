@@ -23,14 +23,15 @@ static char kChooserScheduledKey;
 static BOOL gUPInsideFactory = NO;
 static BOOL gUPEnableHiddenFileHooks = NO;
 
-static const NSInteger kUPBannerTag = 0x55503430;
-static NSString *const kUPBannerOffsetXKey = @"UPBannerOffsetX_v40";
-static NSString *const kUPBannerOffsetBottomKey = @"UPBannerOffsetBottom_v40";
+static const NSInteger kUPBannerTag = 0x55503431;
+static NSString *const kUPBannerOffsetXKey = @"UPBannerOffsetX_v41";
+static NSString *const kUPBannerOffsetBottomKey = @"UPBannerOffsetBottom_v41";
 static NSString *const kUPGitHubLastRepoKey = @"UPGitHubLastRepo_v40";
 static NSString *const kUPGitHubLastBranchKey = @"UPGitHubLastBranch_v40";
 static NSString *const kUPGitHubLastSubpathKey = @"UPGitHubLastSubpath_v40";
 static NSString *const kUPGitHubKeychainService = @"com.custom.unrestrictedpicker.github";
 static NSString *const kUPGitHubKeychainAccount = @"pat_token";
+static NSString *const kUPGitHubActivityType = @"com.custom.unrestrictedpicker.github.upload";
 
 static const unsigned long long kUPMaxTempCacheBytes = 500ULL * 1024ULL * 1024ULL;
 static const unsigned long long kUPMaxStageBytes = 250ULL * 1024ULL * 1024ULL;
@@ -180,7 +181,7 @@ static UIDocumentPickerViewController *UPCallbackController(UIDocumentPickerView
     return orig ?: controller;
 }
 
-// MARK: - Unified Security Scopes
+// MARK: - Unified Security Scopes & RAII Scope Guard
 
 static NSMutableArray<NSArray<NSURL *> *> *UPActiveScopeBatches(void) {
     static NSMutableArray<NSArray<NSURL *> *> *batches = nil;
@@ -218,6 +219,58 @@ static void UPStoreRetainedScopeBatch(NSArray<NSURL *> *started) {
         }
     }
 }
+
+// ARC-managed guard: stops security scopes and cleans temp staging ONLY when the last owner (UI + background worker) finishes.
+@interface UPScopeGuard : NSObject
+@property (nonatomic, strong) NSMutableArray<NSURL *> *scopes;
+@property (nonatomic, strong) NSMutableArray<NSURL *> *tempDirs;
+- (instancetype)initWithStartedScopes:(NSArray<NSURL *> *)startedScopes;
+- (void)addStartedScope:(NSURL *)url;
+- (void)addTempDirToClean:(NSURL *)dirURL;
+@end
+
+@implementation UPScopeGuard
+
+- (instancetype)initWithStartedScopes:(NSArray<NSURL *> *)startedScopes {
+    self = [super init];
+    if (self) {
+        _scopes = [NSMutableArray arrayWithArray:(startedScopes ?: @[])];
+        _tempDirs = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (void)addStartedScope:(NSURL *)url {
+    if (!url) return;
+    @synchronized (self) {
+        [self.scopes addObject:url];
+    }
+}
+
+- (void)addTempDirToClean:(NSURL *)dirURL {
+    if (!dirURL) return;
+    @synchronized (self) {
+        [self.tempDirs addObject:dirURL];
+    }
+}
+
+- (void)dealloc {
+    NSArray<NSURL *> *toStop = nil;
+    NSArray<NSURL *> *toRemove = nil;
+    @synchronized (self) {
+        toStop = [self.scopes copy];
+        toRemove = [self.tempDirs copy];
+        [self.scopes removeAllObjects];
+        [self.tempDirs removeAllObjects];
+    }
+    UPStopSecurityScopes(toStop);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSURL *dir in toRemove) {
+        [fm removeItemAtURL:dir error:nil];
+    }
+}
+
+@end
 
 // MARK: - URL & Temp Storage Helpers
 
@@ -333,7 +386,14 @@ static BOOL UPURLIsRealDirectory(NSURL *url) {
     NSNumber *isPkg = nil;
     [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
     [url getResourceValue:&isPkg forKey:NSURLIsPackageKey error:nil];
-    return isDir.boolValue && !isPkg.boolValue;
+    if (isDir != nil) {
+        return isDir.boolValue && !isPkg.boolValue;
+    }
+    BOOL fallbackDir = NO;
+    if (url.path.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:url.path isDirectory:&fallbackDir]) {
+        return fallbackDir;
+    }
+    return NO;
 }
 
 static BOOL UPFileHasValidZipHeader(NSURL *url) {
@@ -1005,7 +1065,7 @@ static void UPPresentNavAttempt(UIDocumentPickerViewController *pickerController
     [host presentViewController:nav animated:YES completion:nil];
 }
 
-// MARK: - Direct GitHub Folder Uploader (Git Data API + Keychain + SHA-1 Integrity)
+// MARK: - Direct GitHub Files & Folders Uploader (Git Data API + Keychain + SHA-1 Integrity)
 
 static NSString *UPGitBlobSHA1Hex(NSData *data) {
     if (!data) return nil;
@@ -1130,7 +1190,9 @@ static BOOL UPGitHubParseRepoInput(NSString *raw, NSString **outOwner, NSString 
     if (outOwner) *outOwner = owner;
     if (outRepo) *outRepo = repo;
     if (outBranch && clean.count >= 4 && [clean[2] isEqualToString:@"tree"]) {
-        *outBranch = clean[3];
+        // Preserve multi-segment branch names such as feature/ios16
+        NSArray<NSString *> *branchParts = [clean subarrayWithRange:NSMakeRange(3, clean.count - 3)];
+        *outBranch = [branchParts componentsJoinedByString:@"/"];
     }
     return YES;
 }
@@ -1164,86 +1226,148 @@ static NSString *UPGitHubEncodePathSegments(NSString *path) {
 @implementation UPGitHubFileItem
 @end
 
-static NSArray<UPGitHubFileItem *> *UPGitHubScanFolder(NSURL *folderURL,
-                                                       NSString *subPathPrefix,
-                                                       UPCancelToken *token,
-                                                       unsigned long long *outTotalBytes,
-                                                       NSUInteger *outSkippedJunk,
-                                                       NSUInteger *outHiddenCount,
-                                                       NSString **outOversizedFile) {
-    NSMutableArray<UPGitHubFileItem *> *items = [NSMutableArray array];
+static BOOL UPGitHubAppendSingleFile(NSURL *fileURL,
+                                     NSString *relPath,
+                                     NSString *cleanPrefix,
+                                     NSMutableDictionary<NSString *, UPGitHubFileItem *> *byPath,
+                                     unsigned long long *ioTotalBytes,
+                                     NSUInteger *ioSkipped,
+                                     NSUInteger *ioHiddenCount,
+                                     NSString **outOversizedFile) {
+    if (!fileURL || relPath.length == 0) return YES;
+    NSString *nfcRel = [UPGitHubTrimSlashes(relPath) precomposedStringWithCanonicalMapping];
+    if (nfcRel.length == 0 || UPRelativePathContainsJunk(nfcRel, YES)) {
+        if (ioSkipped) (*ioSkipped)++;
+        return YES;
+    }
+
+    NSNumber *isSym = nil;
+    [fileURL getResourceValue:&isSym forKey:NSURLIsSymbolicLinkKey error:nil];
+    if (isSym.boolValue) {
+        if (ioSkipped) (*ioSkipped)++;
+        return YES;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:fileURL.path error:nil];
+    NSNumber *sz = nil;
+    [fileURL getResourceValue:&sz forKey:NSURLFileSizeKey error:nil];
+    unsigned long long fileBytes = sz ? sz.unsignedLongLongValue : [attrs[NSFileSize] unsignedLongLongValue];
+    if (fileBytes > kUPGitHubMaxFileBytes) {
+        if (outOversizedFile) {
+            *outOversizedFile = [NSString stringWithFormat:@"%@ (%@)",
+                nfcRel, [NSByteCountFormatter stringFromByteCount:(long long)fileBytes countStyle:NSByteCountFormatterCountStyleFile]];
+        }
+        return NO;
+    }
+
+    BOOL hasHiddenComponent = NO;
+    for (NSString *comp in [nfcRel pathComponents]) {
+        if (UPIsHiddenDotName(comp)) {
+            hasHiddenComponent = YES;
+            break;
+        }
+    }
+
+    NSString *finalRel = cleanPrefix.length > 0
+        ? [NSString stringWithFormat:@"%@/%@", cleanPrefix, nfcRel]
+        : nfcRel;
+
+    UPGitHubFileItem *existing = byPath[finalRel];
+    if (existing) {
+        if (ioTotalBytes && *ioTotalBytes >= existing.fileSize) {
+            *ioTotalBytes -= existing.fileSize;
+        }
+        if (existing.isHiddenDot && ioHiddenCount && *ioHiddenCount > 0) {
+            (*ioHiddenCount)--;
+        }
+    }
+
+    NSUInteger perms = [attrs[NSFilePosixPermissions] unsignedIntegerValue];
+    UPGitHubFileItem *item = [[UPGitHubFileItem alloc] init];
+    item.fileURL = fileURL;
+    item.relativePath = finalRel;
+    item.fileSize = fileBytes;
+    item.isExecutable = ((perms & 0111) != 0);
+    item.isHiddenDot = hasHiddenComponent;
+
+    byPath[finalRel] = item;
+    if (ioTotalBytes) *ioTotalBytes += fileBytes;
+    if (hasHiddenComponent && ioHiddenCount) (*ioHiddenCount)++;
+    return YES;
+}
+
+static NSArray<UPGitHubFileItem *> *UPGitHubScanItems(NSArray<NSURL *> *inputURLs,
+                                                      NSURL *commonBaseURL,
+                                                      NSString *subPathPrefix,
+                                                      UPCancelToken *token,
+                                                      unsigned long long *outTotalBytes,
+                                                      NSUInteger *outSkippedJunk,
+                                                      NSUInteger *outHiddenCount,
+                                                      NSString **outOversizedFile) {
+    NSMutableDictionary<NSString *, UPGitHubFileItem *> *byPath = [NSMutableDictionary dictionary];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *cleanPrefix = [UPGitHubTrimSlashes(subPathPrefix) precomposedStringWithCanonicalMapping];
     unsigned long long totalBytes = 0;
     NSUInteger skipped = 0;
     NSUInteger hiddenCount = 0;
 
-    // options:0 guarantees hidden dotfiles & folders (.github/workflows/main.yml, .gitignore, etc.) are included.
-    NSDirectoryEnumerator<NSURL *> *en =
-        [fm enumeratorAtURL:folderURL
- includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey]
-                    options:0
-               errorHandler:^BOOL(NSURL *url, NSError *error) { return YES; }];
+    BOOL singleFolderMode = (inputURLs.count == 1 && UPURLIsRealDirectory(inputURLs.firstObject));
 
-    for (NSURL *u in en) {
+    for (NSURL *inputURL in inputURLs) {
         if (token.cancelled) break;
-        NSString *rel = UPRelativePath(folderURL, u);
-        if (!rel || UPRelativePathContainsJunk(rel, YES)) {
-            NSNumber *isDir = nil;
-            [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-            if (isDir.boolValue) [en skipDescendants];
-            skipped++;
-            continue;
-        }
-        NSNumber *isSym = nil;
-        [u getResourceValue:&isSym forKey:NSURLIsSymbolicLinkKey error:nil];
-        if (isSym.boolValue) {
-            skipped++;
-            continue;
-        }
-        NSNumber *isDir = nil;
-        [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-        if (isDir.boolValue) {
-            continue;
-        }
+        if (UPURLIsRealDirectory(inputURL)) {
+            NSString *folderPrefix = singleFolderMode ? @"" : (inputURL.lastPathComponent ?: @"Folder");
+            // options:0 guarantees hidden dotfiles & folders (.github/workflows/main.yml, .gitignore, etc.) are included.
+            NSDirectoryEnumerator<NSURL *> *en =
+                [fm enumeratorAtURL:inputURL
+         includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey]
+                            options:0
+                       errorHandler:^BOOL(NSURL *url, NSError *error) { return YES; }];
 
-        NSDictionary *attrs = [fm attributesOfItemAtPath:u.path error:nil];
-        NSNumber *sz = nil;
-        [u getResourceValue:&sz forKey:NSURLFileSizeKey error:nil];
-        unsigned long long fileBytes = sz ? sz.unsignedLongLongValue : [attrs[NSFileSize] unsignedLongLongValue];
-        if (fileBytes > kUPGitHubMaxFileBytes) {
-            if (outOversizedFile) {
-                *outOversizedFile = [NSString stringWithFormat:@"%@ (%@)",
-                    rel, [NSByteCountFormatter stringFromByteCount:(long long)fileBytes countStyle:NSByteCountFormatterCountStyleFile]];
+            for (NSURL *u in en) {
+                if (token.cancelled) break;
+                NSString *rel = UPRelativePath(inputURL, u);
+                if (!rel || UPRelativePathContainsJunk(rel, YES)) {
+                    NSNumber *isDir = nil;
+                    [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+                    if (isDir.boolValue) [en skipDescendants];
+                    skipped++;
+                    continue;
+                }
+                NSNumber *isSym = nil;
+                [u getResourceValue:&isSym forKey:NSURLIsSymbolicLinkKey error:nil];
+                if (isSym.boolValue) {
+                    skipped++;
+                    continue;
+                }
+                NSNumber *isDir = nil;
+                [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+                if (isDir.boolValue) {
+                    continue;
+                }
+                NSString *combinedRel = folderPrefix.length > 0
+                    ? [NSString stringWithFormat:@"%@/%@", folderPrefix, rel]
+                    : rel;
+                if (!UPGitHubAppendSingleFile(u, combinedRel, cleanPrefix, byPath, &totalBytes, &skipped, &hiddenCount, outOversizedFile)) {
+                    return nil;
+                }
             }
-            return nil;
-        }
-
-        NSString *nfcRel = [rel precomposedStringWithCanonicalMapping];
-        BOOL hasHiddenComponent = NO;
-        for (NSString *comp in [nfcRel pathComponents]) {
-            if (UPIsHiddenDotName(comp)) {
-                hasHiddenComponent = YES;
-                break;
+        } else {
+            NSString *rel = nil;
+            if (commonBaseURL) {
+                rel = UPRelativePath(commonBaseURL, inputURL);
+            }
+            if (rel.length == 0) {
+                rel = inputURL.lastPathComponent ?: @"file";
+            }
+            if (!UPGitHubAppendSingleFile(inputURL, rel, cleanPrefix, byPath, &totalBytes, &skipped, &hiddenCount, outOversizedFile)) {
+                return nil;
             }
         }
-        if (hasHiddenComponent) {
-            hiddenCount++;
-        }
-
-        NSUInteger perms = [attrs[NSFilePosixPermissions] unsignedIntegerValue];
-        UPGitHubFileItem *item = [[UPGitHubFileItem alloc] init];
-        item.fileURL = u;
-        item.relativePath = cleanPrefix.length > 0
-            ? [NSString stringWithFormat:@"%@/%@", cleanPrefix, nfcRel]
-            : nfcRel;
-        item.fileSize = fileBytes;
-        item.isExecutable = ((perms & 0111) != 0);
-        item.isHiddenDot = hasHiddenComponent;
-        [items addObject:item];
-        totalBytes += fileBytes;
     }
 
+    NSMutableArray<UPGitHubFileItem *> *items = [NSMutableArray arrayWithArray:byPath.allValues];
     [items sortUsingComparator:^NSComparisonResult(UPGitHubFileItem *a, UPGitHubFileItem *b) {
         return [a.relativePath compare:b.relativePath];
     }];
@@ -1265,7 +1389,6 @@ static NSData *UPReadFileDataSafely(NSURL *fileURL, NSError **outError) {
                                       error:&coordErr
                                  byAccessor:^(NSURL *newURL) {
         NSError *err = nil;
-        // Never use mmap (NSDataReadingMappedIfSafe) across coordinated reads; copy raw bytes cleanly into memory.
         NSData *loaded = [NSData dataWithContentsOfURL:newURL options:NSDataReadingUncached error:&err];
         if (!loaded) {
             readErr = err;
@@ -1312,11 +1435,11 @@ static NSError *UPGitHubMakeAPIError(NSInteger httpStatus, NSDictionary *jsonBod
     NSMutableString *msg = [NSMutableString stringWithFormat:@"HTTP %ld: %@", (long)httpStatus, ghMsg];
     NSString *lower = ghMsg.lowercaseString;
     if ([lower containsString:@"workflow"]) {
-        [msg appendString:@"\n\nتنبيه: المجلد يحتوي على ملفات .github/workflows — فعّل صلاحية Workflows: Read and write (أو workflow في Classic Token)."];
+        [msg appendString:@"\n\nتنبيه: توجد ملفات .github/workflows — فعّل صلاحية Workflows: Read and write (أو workflow في Classic Token)."];
     } else if (httpStatus == 401) {
         [msg appendString:@"\n\nتأكد من صحة الـ Token وأنه غير منتهي الصلاحية."];
     } else if (httpStatus == 403) {
-        [msg appendString:@"\n\nتأكد من صلاحيات التوكن (Contents: Read and write و Workflows: Read and write)."];
+        [msg appendString:@"\n\nتأكد من صلاحيات التوكن (Contents: Read and write و Workflows: Read and write) أو حد الطلبات."];
     } else if (httpStatus == 404) {
         [msg appendString:@"\n\nتحقق من اسم المستودع (owner/repo) واسم الفرع (مثل main) وصلاحية وصول التوكن للمستودع."];
     }
@@ -1353,7 +1476,7 @@ static NSDictionary *UPGitHubRequestJSON(NSURLSession *session,
         }
     }
 
-    const int maxAttempts = 4;
+    const int maxAttempts = 5;
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
         if (cancelToken.cancelled) {
             if (outError) *outError = UPCancelledError();
@@ -1366,7 +1489,7 @@ static NSDictionary *UPGitHubRequestJSON(NSURLSession *session,
         [req setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
         [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
         [req setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
-        [req setValue:@"UnrestrictedPicker/4.0.0" forHTTPHeaderField:@"User-Agent"];
+        [req setValue:@"UnrestrictedPicker/4.1.0" forHTTPHeaderField:@"User-Agent"];
         if (bodyData) {
             [req setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
             req.HTTPBody = bodyData;
@@ -1407,16 +1530,29 @@ static NSDictionary *UPGitHubRequestJSON(NSURLSession *session,
         NSString *errMsgLower = ([dict[@"message"] isKindOfClass:[NSString class]] ? [dict[@"message"] lowercaseString] : @"");
 
         NSString *retryAfterStr = httpResp ? [httpResp valueForHTTPHeaderField:@"Retry-After"] : nil;
-        BOOL isSecondaryRateLimit = (status == 403 && (retryAfterStr.length > 0 || [errMsgLower containsString:@"rate limit"]));
-        BOOL transientStatus = (status == 429 || status == 502 || status == 503 || status == 504 || isSecondaryRateLimit);
+        NSString *rateRemStr = httpResp ? [httpResp valueForHTTPHeaderField:@"x-ratelimit-remaining"] : nil;
+        NSString *rateResetStr = httpResp ? [httpResp valueForHTTPHeaderField:@"x-ratelimit-reset"] : nil;
+
+        BOOL isRateLimit403 = (status == 403 && (retryAfterStr.length > 0 ||
+                                                 [rateRemStr isEqualToString:@"0"] ||
+                                                 [errMsgLower containsString:@"rate limit"] ||
+                                                 [errMsgLower containsString:@"secondary rate"] ||
+                                                 [errMsgLower containsString:@"abuse"]));
+        BOOL transientStatus = (status == 429 || status == 502 || status == 503 || status == 504 || isRateLimit403);
         BOOL transientNet = (netErr && (netErr.code == NSURLErrorTimedOut || netErr.code == NSURLErrorNetworkConnectionLost));
 
         if ((transientStatus || transientNet) && attempt < maxAttempts) {
-            NSTimeInterval delay = (NSTimeInterval)(attempt * 2.0);
+            NSTimeInterval delay = (NSTimeInterval)(attempt * 2.5);
             if (retryAfterStr.length > 0) {
                 double headerDelay = [retryAfterStr doubleValue];
                 if (headerDelay > 0.0) {
-                    delay = MIN(headerDelay, 20.0);
+                    delay = MIN(headerDelay, 30.0);
+                }
+            } else if (rateResetStr.length > 0 && [rateRemStr isEqualToString:@"0"]) {
+                double resetEpoch = [rateResetStr doubleValue];
+                double waitSec = resetEpoch - [[NSDate date] timeIntervalSince1970] + 1.0;
+                if (waitSec > 0.0 && waitSec <= 30.0) {
+                    delay = waitSec;
                 }
             }
             UPLog(@"GitHub API retry %d/%d after HTTP %ld / err=%@ (wait %.1fs)",
@@ -1446,17 +1582,18 @@ static NSDictionary *UPGitHubRequestJSON(NSURLSession *session,
     return nil;
 }
 
-static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
-                                            NSString *owner,
-                                            NSString *repo,
-                                            NSString *branch,
-                                            NSString *subPath,
-                                            NSString *commitMessage,
-                                            NSString *token,
-                                            UPCancelToken *cancelToken,
-                                            void (^progressBlock)(float progress, NSString *statusText),
-                                            NSUInteger *outUploadedCount,
-                                            NSError **outError) {
+static NSString *UPGitHubUploadItemsAtomic(NSArray<NSURL *> *inputURLs,
+                                           NSURL *commonBaseURL,
+                                           NSString *owner,
+                                           NSString *repo,
+                                           NSString *branch,
+                                           NSString *subPath,
+                                           NSString *commitMessage,
+                                           NSString *token,
+                                           UPCancelToken *cancelToken,
+                                           void (^progressBlock)(float progress, NSString *statusText),
+                                           NSUInteger *outUploadedCount,
+                                           NSError **outError) {
     void (^report)(float, NSString *) = ^(float p, NSString *txt) {
         if (!progressBlock) return;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1464,13 +1601,13 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
         });
     };
 
-    report(0.02f, @"جاري فحص ملفات المجلد...");
+    report(0.02f, @"جاري فحص الملفات...");
     unsigned long long totalBytes = 0;
     NSUInteger skippedCount = 0;
     NSUInteger hiddenCount = 0;
     NSString *oversizedFile = nil;
     NSArray<UPGitHubFileItem *> *files =
-        UPGitHubScanFolder(folderURL, subPath, cancelToken, &totalBytes, &skippedCount, &hiddenCount, &oversizedFile);
+        UPGitHubScanItems(inputURLs, commonBaseURL, subPath, cancelToken, &totalBytes, &skippedCount, &hiddenCount, &oversizedFile);
 
     if (cancelToken.cancelled) {
         if (outError) *outError = UPCancelledError();
@@ -1478,7 +1615,7 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     }
     if (oversizedFile) {
         if (outError) {
-            NSString *msg = [NSString stringWithFormat:@"الملف %@ يتجاوز الحد الآمن (25 MB) للرفع عبر API داخل المتصفح. استخدم git في NewTerm للملفات الضخمة.", oversizedFile];
+            NSString *msg = [NSString stringWithFormat:@"الملف %@ يتجاوز الحد الآمن (25 MB) للرفع عبر API. استخدم git في NewTerm للملفات الضخمة.", oversizedFile];
             *outError = [NSError errorWithDomain:@"UnrestrictedPicker.GitHub"
                                             code:-20
                                         userInfo:@{NSLocalizedDescriptionKey: msg}];
@@ -1489,7 +1626,7 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
         if (outError) {
             *outError = [NSError errorWithDomain:@"UnrestrictedPicker.GitHub"
                                             code:-21
-                                        userInfo:@{NSLocalizedDescriptionKey: @"المجلد لا يحتوي على ملفات صالحة للرفع."}];
+                                        userInfo:@{NSLocalizedDescriptionKey: @"لا توجد ملفات صالحة للرفع."}];
         }
         return nil;
     }
@@ -1521,7 +1658,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
         BOOL treatAsEmptyRepo = (refStatus == 409);
 
         if (!refJSON && refStatus == 404) {
-            // Check repository metadata to distinguish empty repo vs wrong branch name.
             NSInteger repoStatus = 0;
             NSError *repoMetaErr = nil;
             NSDictionary *repoMeta = UPGitHubRequestJSON(session, @"GET", repoBase, token, nil, cancelToken, &repoStatus, &repoMetaErr);
@@ -1547,7 +1683,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
             NSDictionary *obj = [refJSON[@"object"] isKindOfClass:[NSDictionary class]] ? refJSON[@"object"] : nil;
             parentCommitSHA = [obj[@"sha"] isKindOfClass:[NSString class]] ? obj[@"sha"] : nil;
         } else if (treatAsEmptyRepo) {
-            // Empty repository: bootstrap one non-workflow file via Contents API so Git Data API works.
             NSUInteger pickIdx = 0;
             for (NSUInteger i = 0; i < files.count; i++) {
                 if (![files[i].relativePath hasPrefix:@".github/workflows/"]) {
@@ -1590,7 +1725,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
                 return nil;
             }
 
-            // Verify uploaded content SHA matches local Git blob SHA-1
             NSDictionary *contentObj = [initResp[@"content"] isKindOfClass:[NSDictionary class]] ? initResp[@"content"] : nil;
             NSString *remoteContentSHA = [contentObj[@"sha"] isKindOfClass:[NSString class]] ? contentObj[@"sha"] : nil;
             if (firstExpectedSHA.length > 0 && remoteContentSHA.length > 0 &&
@@ -1610,7 +1744,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
                 baseTreeSHA = initTreeObj[@"sha"];
             }
 
-            // Only skip re-uploading in the atomic tree if it doesn't need executable bit (100755)
             if (!firstItem.isExecutable) {
                 bootstrappedIndex = pickIdx;
                 if (files.count == 1) {
@@ -1633,7 +1766,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
             return nil;
         }
 
-        // Step 2: Fetch base tree SHA from parent commit (if not already obtained from bootstrap)
         if (baseTreeSHA.length == 0) {
             NSString *commitEndpoint = [NSString stringWithFormat:@"%@/git/commits/%@", repoBase, parentCommitSHA];
             NSError *commitErr = nil;
@@ -1655,7 +1787,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
             return nil;
         }
 
-        // Step 3: Upload each file as a Git Blob with end-to-end SHA-1 verification
         NSMutableArray<NSDictionary *> *treeEntries = [NSMutableArray arrayWithCapacity:files.count];
         NSString *blobsEndpoint = [NSString stringWithFormat:@"%@/git/blobs", repoBase];
         NSUInteger uploadedSoFar = (bootstrappedIndex != NSNotFound) ? 1 : 0;
@@ -1721,10 +1852,17 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
                 @"type": @"blob",
                 @"sha": blobSHA,
             }];
+
+            // Gentle pacing on large multi-file batches to reduce GitHub secondary rate-limit triggers
+            if (files.count >= 40 && (uploadedSoFar % 25 == 0)) {
+                if (!UPSleepCancellable(0.35, cancelToken)) {
+                    if (outError) *outError = UPCancelledError();
+                    return nil;
+                }
+            }
         }
 
-        // Step 4: Create new Git Tree preserving all nested subdirectories & hidden dotfiles (chunked for large repos)
-        report(0.91f, @"بناء شجرة المجلدات الكاملة...");
+        report(0.91f, @"بناء شجرة الملفات الكاملة...");
         NSString *treesEndpoint = [NSString stringWithFormat:@"%@/git/trees", repoBase];
         NSString *currentTreeSHA = baseTreeSHA;
         const NSUInteger chunkSize = 300;
@@ -1745,7 +1883,7 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
                 if (outError) {
                     *outError = treeErr ?: [NSError errorWithDomain:@"UnrestrictedPicker.GitHub"
                                                                code:-27
-                                                           userInfo:@{NSLocalizedDescriptionKey: @"فشل إنشاء شجرة المجلدات في GitHub."}];
+                                                           userInfo:@{NSLocalizedDescriptionKey: @"فشل إنشاء شجرة الملفات في GitHub."}];
                 }
                 return nil;
             }
@@ -1753,7 +1891,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
         }
         NSString *newTreeSHA = currentTreeSHA;
 
-        // Step 5: Create Atomic Commit
         report(0.95f, @"إنشاء الـ Commit...");
         NSString *newCommitEndpoint = [NSString stringWithFormat:@"%@/git/commits", repoBase];
         NSDictionary *commitBody = @{
@@ -1773,7 +1910,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
         }
         finalCommitSHA = newCommitResp[@"sha"];
 
-        // Step 6: Update Branch Ref
         report(0.98f, [NSString stringWithFormat:@"تحديث الفرع %@...", branch]);
         NSString *updateRefEndpoint = [NSString stringWithFormat:@"%@/git/refs/heads/%@", repoBase, encBranch];
         NSDictionary *refPatchBody = @{
@@ -1790,17 +1926,97 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
         if (outUploadedCount) *outUploadedCount = files.count;
         UPLog(@"GitHub upload succeeded: %@/%@@%@ files=%lu hidden=%lu skipped=%lu bytes=%llu commit=%@",
               owner, repo, branch, (unsigned long)files.count, (unsigned long)hiddenCount, (unsigned long)skippedCount, totalBytes, finalCommitSHA);
-        report(1.0f, @"تم رفع المجلد بالكامل بنجاح!");
+        report(1.0f, @"تم الرفع بالكامل بنجاح!");
         return finalCommitSHA;
     } @finally {
         [session finishTasksAndInvalidate];
     }
 }
 
+// MARK: - NSItemProvider Resolution for Files App / Share Sheet
+
+static NSString *UPPreferredProviderType(NSItemProvider *provider) {
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeFolder.identifier]) {
+        return UTTypeFolder.identifier;
+    }
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier]) {
+        return UTTypeFileURL.identifier;
+    }
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeData.identifier]) {
+        return UTTypeData.identifier;
+    }
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeItem.identifier]) {
+        return UTTypeItem.identifier;
+    }
+    return provider.registeredTypeIdentifiers.firstObject;
+}
+
+static NSURL *UPResolveSingleItemProviderSync(NSItemProvider *provider,
+                                              NSURL *stageDir,
+                                              NSUInteger index,
+                                              UPScopeGuard *scopeGuard) {
+    NSString *typeID = UPPreferredProviderType(provider);
+    if (typeID.length == 0) return nil;
+
+    __block NSURL *resolvedURL = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *slotDir = [stageDir URLByAppendingPathComponent:[NSString stringWithFormat:@"p%lu", (unsigned long)index] isDirectory:YES];
+
+    [provider loadInPlaceFileRepresentationForTypeIdentifier:typeID
+                                           completionHandler:^(NSURL * _Nullable url, BOOL isInPlace, NSError * _Nullable error) {
+        if (url && url.isFileURL) {
+            if (isInPlace) {
+                if ([url startAccessingSecurityScopedResource]) {
+                    [scopeGuard addStartedScope:url];
+                }
+                resolvedURL = url;
+            } else {
+                [fm createDirectoryAtURL:slotDir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *name = url.lastPathComponent.length > 0 ? url.lastPathComponent : (provider.suggestedName ?: @"file");
+                NSURL *dest = [slotDir URLByAppendingPathComponent:name];
+                [fm removeItemAtURL:dest error:nil];
+                if ([fm copyItemAtURL:url toURL:dest error:nil]) {
+                    resolvedURL = dest;
+                }
+            }
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)));
+
+    if (resolvedURL) return resolvedURL;
+
+    dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
+    [provider loadFileRepresentationForTypeIdentifier:typeID
+                                    completionHandler:^(NSURL * _Nullable url, NSError * _Nullable error) {
+        if (url && url.isFileURL) {
+            [fm createDirectoryAtURL:slotDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSString *name = url.lastPathComponent.length > 0 ? url.lastPathComponent : (provider.suggestedName ?: @"file");
+            NSURL *dest = [slotDir URLByAppendingPathComponent:name];
+            [fm removeItemAtURL:dest error:nil];
+            if ([fm copyItemAtURL:url toURL:dest error:nil]) {
+                resolvedURL = dest;
+            }
+        }
+        dispatch_semaphore_signal(sem2);
+    }];
+    dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)));
+
+    return resolvedURL;
+}
+
+// MARK: - GitHub Upload View Controller (Files + Folders + Share Sheet)
+
 @interface UPGitHubUploadViewController : UIViewController <UITextFieldDelegate, UIAdaptivePresentationControllerDelegate>
-@property (nonatomic, strong) NSURL *folderURL;
+@property (nonatomic, strong) NSMutableArray<NSURL *> *itemURLs;
+@property (nonatomic, copy) NSArray<NSItemProvider *> *itemProviders;
+@property (nonatomic, strong) NSURL *commonBaseURL;
+@property (nonatomic, strong) UPScopeGuard *scopeGuard;
 @property (nonatomic, copy) void (^onFinish)(BOOL uploaded);
 @property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UILabel *targetTitleLabel;
 @property (nonatomic, strong) UILabel *folderSummaryLabel;
 @property (nonatomic, strong) UITextField *repoField;
 @property (nonatomic, strong) UITextField *branchField;
@@ -1813,16 +2029,29 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIButton *uploadButton;
 @property (nonatomic, strong) UPCancelToken *cancelToken;
+@property (nonatomic, assign) BOOL isPreparing;
 @property (nonatomic, assign) BOOL isUploading;
 @property (nonatomic, assign) BOOL finished;
+- (instancetype)initWithItemURLs:(NSArray<NSURL *> *)itemURLs
+                   itemProviders:(NSArray<NSItemProvider *> *)itemProviders
+                         baseURL:(NSURL *)commonBaseURL
+                      scopeGuard:(UPScopeGuard *)scopeGuard
+                        onFinish:(void (^)(BOOL uploaded))onFinish;
 @end
 
 @implementation UPGitHubUploadViewController
 
-- (instancetype)initWithFolderURL:(NSURL *)folderURL onFinish:(void (^)(BOOL uploaded))onFinish {
+- (instancetype)initWithItemURLs:(NSArray<NSURL *> *)itemURLs
+                   itemProviders:(NSArray<NSItemProvider *> *)itemProviders
+                         baseURL:(NSURL *)commonBaseURL
+                      scopeGuard:(UPScopeGuard *)scopeGuard
+                        onFinish:(void (^)(BOOL uploaded))onFinish {
     self = [super initWithNibName:nil bundle:nil];
     if (self) {
-        _folderURL = folderURL;
+        _itemURLs = [NSMutableArray arrayWithArray:(itemURLs ?: @[])];
+        _itemProviders = [itemProviders copy] ?: @[];
+        _commonBaseURL = commonBaseURL;
+        _scopeGuard = scopeGuard ?: [[UPScopeGuard alloc] initWithStartedScopes:@[]];
         _onFinish = [onFinish copy];
     }
     return self;
@@ -1830,6 +2059,34 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (NSString *)displayTargetTitle {
+    if (self.itemURLs.count == 1) {
+        NSURL *u = self.itemURLs.firstObject;
+        NSString *name = u.lastPathComponent.length > 0 ? u.lastPathComponent : @"عنصر";
+        return UPURLIsRealDirectory(u)
+            ? [NSString stringWithFormat:@"المجلد: %@", name]
+            : [NSString stringWithFormat:@"الملف: %@", name];
+    }
+    if (self.itemURLs.count > 1) {
+        return [NSString stringWithFormat:@"العناصر المختارة: %lu ملف/مجلد", (unsigned long)self.itemURLs.count];
+    }
+    if (self.itemProviders.count > 0) {
+        return [NSString stringWithFormat:@"عناصر من المشاركة: %lu", (unsigned long)self.itemProviders.count];
+    }
+    return @"رفع إلى GitHub";
+}
+
+- (NSString *)defaultCommitMessage {
+    if (self.itemURLs.count == 1) {
+        NSString *name = self.itemURLs.firstObject.lastPathComponent ?: @"files";
+        return [NSString stringWithFormat:@"Upload %@ via UnrestrictedPicker", name];
+    }
+    if (self.itemURLs.count > 1) {
+        return [NSString stringWithFormat:@"Upload %lu items via UnrestrictedPicker", (unsigned long)self.itemURLs.count];
+    }
+    return @"Upload files via UnrestrictedPicker";
 }
 
 - (UITextField *)makeInputFieldWithPlaceholder:(NSString *)placeholder secure:(BOOL)secure {
@@ -1882,7 +2139,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     stack.spacing = 10.0;
     [self.scrollView addSubview:stack];
 
-    // Folder info card
     UIView *card = [[UIView alloc] init];
     card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
     card.layer.cornerRadius = 12.0;
@@ -1892,19 +2148,19 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     cardStack.axis = UILayoutConstraintAxisVertical;
     cardStack.spacing = 4.0;
 
-    UILabel *folderTitle = [[UILabel alloc] init];
-    folderTitle.text = [NSString stringWithFormat:@"المجلد: %@", self.folderURL.lastPathComponent ?: @"Folder"];
-    folderTitle.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold];
-    folderTitle.textColor = [UIColor labelColor];
-    folderTitle.numberOfLines = 0;
+    self.targetTitleLabel = [[UILabel alloc] init];
+    self.targetTitleLabel.text = [self displayTargetTitle];
+    self.targetTitleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold];
+    self.targetTitleLabel.textColor = [UIColor labelColor];
+    self.targetTitleLabel.numberOfLines = 0;
 
     self.folderSummaryLabel = [[UILabel alloc] init];
-    self.folderSummaryLabel.text = @"جاري فحص المجلد والملفات المخفية...";
+    self.folderSummaryLabel.text = @"جاري تجهيز وفحص الملفات...";
     self.folderSummaryLabel.font = [UIFont systemFontOfSize:13.0];
     self.folderSummaryLabel.textColor = [UIColor secondaryLabelColor];
     self.folderSummaryLabel.numberOfLines = 0;
 
-    [cardStack addArrangedSubview:folderTitle];
+    [cardStack addArrangedSubview:self.targetTitleLabel];
     [cardStack addArrangedSubview:self.folderSummaryLabel];
     [card addSubview:cardStack];
     [NSLayoutConstraint activateConstraints:@[
@@ -1917,7 +2173,20 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
 
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
 
-    [stack addArrangedSubview:[self makeFieldTitle:@"المستودع (owner/repo أو رابط GitHub)"]];
+    UIStackView *repoHeader = [[UIStackView alloc] init];
+    repoHeader.axis = UILayoutConstraintAxisHorizontal;
+    repoHeader.alignment = UIStackViewAlignmentCenter;
+    repoHeader.spacing = 8.0;
+    [repoHeader addArrangedSubview:[self makeFieldTitle:@"المستودع (owner/repo أو رابط GitHub)"]];
+
+    UIButton *pasteBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [pasteBtn setTitle:@"لصق رابط" forState:UIControlStateNormal];
+    pasteBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [pasteBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [pasteBtn addTarget:self action:@selector(pasteRepoTapped) forControlEvents:UIControlEventTouchUpInside];
+    [repoHeader addArrangedSubview:pasteBtn];
+    [stack addArrangedSubview:repoHeader];
+
     self.repoField = [self makeInputFieldWithPlaceholder:@"username/repo أو https://github.com/user/repo" secure:NO];
     self.repoField.text = [ud stringForKey:kUPGitHubLastRepoKey] ?: @"";
     [stack addArrangedSubview:self.repoField];
@@ -1929,13 +2198,13 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     [stack addArrangedSubview:self.branchField];
 
     [stack addArrangedSubview:[self makeFieldTitle:@"مسار فرعي داخل المستودع (اختياري — اتركه فارغاً للجذر)"]];
-    self.subpathField = [self makeInputFieldWithPlaceholder:@"مثال: src (أو فارغ لرفع .github بالجذر)" secure:NO];
+    self.subpathField = [self makeInputFieldWithPlaceholder:@"مثال: src أو .github/workflows (أو فارغ للجذر)" secure:NO];
     self.subpathField.text = [ud stringForKey:kUPGitHubLastSubpathKey] ?: @"";
     [stack addArrangedSubview:self.subpathField];
 
     [stack addArrangedSubview:[self makeFieldTitle:@"رسالة التعديل (Commit Message)"]];
-    self.commitField = [self makeInputFieldWithPlaceholder:@"Upload folder via UnrestrictedPicker" secure:NO];
-    self.commitField.text = [NSString stringWithFormat:@"Upload %@ via UnrestrictedPicker", self.folderURL.lastPathComponent ?: @"folder"];
+    self.commitField = [self makeInputFieldWithPlaceholder:@"Upload files via UnrestrictedPicker" secure:NO];
+    self.commitField.text = [self defaultCommitMessage];
     [stack addArrangedSubview:self.commitField];
 
     [stack addArrangedSubview:[self makeFieldTitle:@"GitHub Token (فعّل صلاحية Contents + Workflows)"]];
@@ -1946,7 +2215,6 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     }
     [stack addArrangedSubview:self.tokenField];
 
-    // Save token row + clear button
     UIStackView *tokenRow = [[UIStackView alloc] init];
     tokenRow.axis = UILayoutConstraintAxisHorizontal;
     tokenRow.alignment = UIStackViewAlignmentCenter;
@@ -1981,11 +2249,11 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     self.statusLabel.textColor = [UIColor secondaryLabelColor];
     self.statusLabel.numberOfLines = 0;
     self.statusLabel.textAlignment = NSTextAlignmentCenter;
-    self.statusLabel.text = @"يرفع جميع المجلدات الفرعية والملفات المخفية (.github/workflows) مع تحقق SHA-1 في Commit واحد.";
+    self.statusLabel.text = @"يرفع الملفات أو المجلدات الكاملة والملفات المخفية (.github/workflows) مع تحقق SHA-1 في Commit واحد.";
     [stack addArrangedSubview:self.statusLabel];
 
     self.uploadButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.uploadButton setTitle:@"بدء رفع المجلد بالكامل إلى GitHub" forState:UIControlStateNormal];
+    [self.uploadButton setTitle:@"بدء الرفع إلى GitHub" forState:UIControlStateNormal];
     [self.uploadButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     self.uploadButton.backgroundColor = [UIColor systemBlueColor];
     self.uploadButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold];
@@ -2011,7 +2279,7 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
                                                  name:UIKeyboardWillChangeFrameNotification
                                                object:nil];
 
-    [self scanFolderSummaryAsync];
+    [self prepareAndScanItemsAsync];
 }
 
 - (void)keyboardWillChange:(NSNotification *)note {
@@ -2033,28 +2301,89 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     return YES;
 }
 
-- (void)scanFolderSummaryAsync {
-    NSURL *folderURL = self.folderURL;
+- (void)pasteRepoTapped {
+    NSString *clip = [UIPasteboard generalPasteboard].string;
+    if (clip.length == 0) return;
+    NSString *owner = nil;
+    NSString *repo = nil;
+    NSString *branch = nil;
+    if (UPGitHubParseRepoInput(clip, &owner, &repo, &branch)) {
+        self.repoField.text = [NSString stringWithFormat:@"%@/%@", owner, repo];
+        if (branch.length > 0) {
+            self.branchField.text = branch;
+        }
+    } else {
+        self.repoField.text = [clip stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+}
+
+- (void)prepareAndScanItemsAsync {
+    self.isPreparing = YES;
+    self.uploadButton.enabled = NO;
+    self.uploadButton.alpha = 0.6;
+
+    NSArray<NSURL *> *initialURLs = [self.itemURLs copy];
+    NSArray<NSItemProvider *> *providers = [self.itemProviders copy];
+    NSURL *baseURL = self.commonBaseURL;
+    UPScopeGuard *guard = self.scopeGuard;
     __weak typeof(self) weakSelf = self;
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableArray<NSURL *> *resolved = [NSMutableArray arrayWithArray:initialURLs];
+        if (providers.count > 0) {
+            NSError *dirErr = nil;
+            NSURL *stageDir = UPMakeBatchDirectory(&dirErr);
+            if (stageDir) {
+                [guard addTempDirToClean:stageDir];
+                for (NSUInteger i = 0; i < providers.count; i++) {
+                    NSURL *u = UPResolveSingleItemProviderSync(providers[i], stageDir, i, guard);
+                    if (u) {
+                        BOOL exists = NO;
+                        for (NSURL *ex in resolved) {
+                            if (UPURLMatches(ex, u)) { exists = YES; break; }
+                        }
+                        if (!exists) [resolved addObject:u];
+                    }
+                }
+            }
+        }
+
         UPCancelToken *scanTok = [[UPCancelToken alloc] init];
         unsigned long long totalBytes = 0;
         NSUInteger skipped = 0;
         NSUInteger hidden = 0;
         NSString *oversized = nil;
         NSArray<UPGitHubFileItem *> *items =
-            UPGitHubScanFolder(folderURL, @"", scanTok, &totalBytes, &skipped, &hidden, &oversized);
+            UPGitHubScanItems(resolved, baseURL, @"", scanTok, &totalBytes, &skipped, &hidden, &oversized);
+
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
+            s.isPreparing = NO;
+            s.itemURLs = resolved;
+            s.targetTitleLabel.text = [s displayTargetTitle];
+            if ([s.commitField.text hasPrefix:@"Upload "]) {
+                s.commitField.text = [s defaultCommitMessage];
+            }
+
             if (oversized) {
                 s.folderSummaryLabel.textColor = [UIColor systemRedColor];
                 s.folderSummaryLabel.text = [NSString stringWithFormat:@"تنبيه: الملف %@ أكبر من 25 MB.", oversized];
+                s.uploadButton.enabled = NO;
+                s.uploadButton.alpha = 0.5;
+            } else if (items.count == 0) {
+                s.folderSummaryLabel.textColor = [UIColor systemRedColor];
+                s.folderSummaryLabel.text = @"تعذّر العثور على ملفات صالحة للرفع.";
+                s.uploadButton.enabled = NO;
+                s.uploadButton.alpha = 0.5;
             } else {
                 NSString *sizeStr = [NSByteCountFormatter stringFromByteCount:(long long)totalBytes
                                                                    countStyle:NSByteCountFormatterCountStyleFile];
-                s.folderSummaryLabel.text = [NSString stringWithFormat:@"%lu ملف جاهز للرفع (منها %lu مخفي مثل .github) • الحجم: %@ • تم استبعاد %lu من المخلفات",
+                s.folderSummaryLabel.textColor = [UIColor secondaryLabelColor];
+                s.folderSummaryLabel.text = [NSString stringWithFormat:@"%lu ملف جاهز للرفع (منها %lu مخفي مثل .github) • الحجم: %@ • تم استبعاد %lu",
                                              (unsigned long)items.count, (unsigned long)hidden, sizeStr, (unsigned long)skipped];
+                s.uploadButton.enabled = YES;
+                s.uploadButton.alpha = 1.0;
             }
         });
     });
@@ -2108,6 +2437,7 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
 }
 
 - (void)uploadOrCancelTapped {
+    if (self.isPreparing) return;
     if (self.isUploading) {
         [self.cancelToken cancel];
         self.statusLabel.text = @"جاري إلغاء العملية...";
@@ -2132,7 +2462,7 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     NSString *subPath = [self.subpathField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSString *commitMsg = [self.commitField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (commitMsg.length == 0) {
-        commitMsg = @"Upload folder via UnrestrictedPicker";
+        commitMsg = [self defaultCommitMessage];
     }
     NSString *token = [self.tokenField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (token.length == 0) {
@@ -2145,7 +2475,9 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
     [ud setObject:branch forKey:kUPGitHubLastBranchKey];
     [ud setObject:subPath forKey:kUPGitHubLastSubpathKey];
     if (self.saveTokenSwitch.isOn) {
-        UPGitHubSaveToken(token);
+        if (!UPGitHubSaveToken(token)) {
+            self.statusLabel.text = @"تنبيه: تعذّر حفظ التوكن في Keychain لهذا التطبيق، سيتم استخدامه مؤقتاً للرفع.";
+        }
     }
 
     self.isUploading = YES;
@@ -2176,20 +2508,26 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
         }];
     }
 
-    NSURL *folderURL = self.folderURL;
+    NSArray<NSURL *> *urlsToUpload = [self.itemURLs copy];
+    NSURL *baseURL = self.commonBaseURL;
+    // Strongly retain guard inside worker block so security scopes & temp files stay valid until worker exits
+    UPScopeGuard *workerGuard = self.scopeGuard;
     __weak typeof(self) weakSelf = self;
+
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        (void)workerGuard;
         NSUInteger uploadedCount = 0;
         NSError *uploadErr = nil;
-        NSString *commitSHA = UPGitHubUploadFolderAtomic(folderURL,
-                                                         owner,
-                                                         repo,
-                                                         branch,
-                                                         subPath,
-                                                         commitMsg,
-                                                         token,
-                                                         activeToken,
-                                                         ^(float progress, NSString *statusText) {
+        NSString *commitSHA = UPGitHubUploadItemsAtomic(urlsToUpload,
+                                                        baseURL,
+                                                        owner,
+                                                        repo,
+                                                        branch,
+                                                        subPath,
+                                                        commitMsg,
+                                                        token,
+                                                        activeToken,
+                                                        ^(float progress, NSString *statusText) {
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
             [s.progressView setProgress:progress animated:YES];
@@ -2208,7 +2546,7 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
             s.isUploading = NO;
             [s setInputsEnabled:YES];
             s.uploadButton.enabled = YES;
-            [s.uploadButton setTitle:@"بدء رفع المجلد بالكامل إلى GitHub" forState:UIControlStateNormal];
+            [s.uploadButton setTitle:@"بدء الرفع إلى GitHub" forState:UIControlStateNormal];
             s.uploadButton.backgroundColor = [UIColor systemBlueColor];
 
             if (activeToken.cancelled || (uploadErr && uploadErr.code == -99)) {
@@ -2219,13 +2557,13 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
             if (uploadErr || commitSHA.length == 0) {
                 s.statusLabel.textColor = [UIColor systemRedColor];
                 s.statusLabel.text = @"فشل الرفع — راجع الرسالة.";
-                UPShowErrorAlertOnVC(s, uploadErr.localizedDescription ?: @"فشل رفع المجلد إلى GitHub.", nil);
+                UPShowErrorAlertOnVC(s, uploadErr.localizedDescription ?: @"فشل الرفع إلى GitHub.", nil);
                 return;
             }
 
             NSString *shortSHA = commitSHA.length > 7 ? [commitSHA substringToIndex:7] : commitSHA;
             NSString *commitURLStr = [NSString stringWithFormat:@"https://github.com/%@/%@/commit/%@", owner, repo, commitSHA];
-            NSString *doneMsg = [NSString stringWithFormat:@"تم رفع %lu ملف بجميع المجلدات الفرعية والملفات المخفية (مع تحقق SHA-1) إلى %@/%@ (%@)\nCommit: %@",
+            NSString *doneMsg = [NSString stringWithFormat:@"تم رفع %lu ملف (مع تحقق SHA-1) إلى %@/%@ (%@)\nCommit: %@",
                                  (unsigned long)uploadedCount, owner, repo, branch, shortSHA];
 
             UIAlertController *okAlert =
@@ -2268,30 +2606,37 @@ static NSString *UPGitHubUploadFolderAtomic(NSURL *folderURL,
 static void UPPresentGitHubUploaderFromPicker(UIDocumentPickerViewController *pickerController,
                                               UIViewController *savedPresenter,
                                               id<UIDocumentPickerDelegate> realDelegate,
-                                              NSURL *folderURL,
+                                              NSArray<NSURL *> *itemURLs,
+                                              NSURL *commonBaseURL,
                                               NSArray<NSURL *> *heldScopes) {
     UIDocumentPickerViewController *origPicker = UPCallbackController(pickerController);
+    UPScopeGuard *guard = [[UPScopeGuard alloc] initWithStartedScopes:heldScopes];
     UPGitHubUploadViewController *vc =
-        [[UPGitHubUploadViewController alloc] initWithFolderURL:folderURL
-                                                       onFinish:^(BOOL uploaded) {
-        UPStopSecurityScopes(heldScopes);
+        [[UPGitHubUploadViewController alloc] initWithItemURLs:itemURLs
+                                                 itemProviders:nil
+                                                       baseURL:commonBaseURL
+                                                    scopeGuard:guard
+                                                      onFinish:^(BOOL uploaded) {
         UPCallDelegateCancelDirect(realDelegate, origPicker);
     }];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     nav.presentationController.delegate = vc;
     UPPresentNavAttempt(pickerController, savedPresenter, nav, ^{
-        UPStopSecurityScopes(heldScopes);
         UPCallDelegateCancelDirect(realDelegate, origPicker);
     }, 30);
 }
 
 static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
-                                           NSURL *folderURL,
+                                           NSArray<NSURL *> *itemURLs,
+                                           NSURL *commonBaseURL,
                                            void (^onFinish)(BOOL uploaded)) {
     UPGitHubUploadViewController *vc =
-        [[UPGitHubUploadViewController alloc] initWithFolderURL:folderURL
-                                                       onFinish:onFinish];
+        [[UPGitHubUploadViewController alloc] initWithItemURLs:itemURLs
+                                                 itemProviders:nil
+                                                       baseURL:commonBaseURL
+                                                    scopeGuard:nil
+                                                      onFinish:onFinish];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     nav.presentationController.delegate = vc;
@@ -2299,6 +2644,116 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
         if (onFinish) onFinish(NO);
     }, 15);
 }
+
+// MARK: - Native Share Sheet UIActivity (Upload Right Away From Files App & Any App)
+
+@protocol UPFileURLReadable <NSObject>
+- (NSURL *)fileURL;
+@end
+
+@interface UPGitHubUploadActivity : UIActivity
+@property (nonatomic, strong) NSMutableArray<NSURL *> *collectedURLs;
+@property (nonatomic, strong) NSMutableArray<NSItemProvider *> *collectedProviders;
+@end
+
+@implementation UPGitHubUploadActivity
+
++ (UIActivityCategory)activityCategory {
+    return UIActivityCategoryAction;
+}
+
+- (UIActivityType)activityType {
+    return kUPGitHubActivityType;
+}
+
+- (NSString *)activityTitle {
+    return @"رفع إلى GitHub (API)";
+}
+
+- (UIImage *)activityImage {
+    UIImage *img = [UIImage systemImageNamed:@"arrow.up.to.line.circle.fill"];
+    if (!img) img = [UIImage systemImageNamed:@"icloud.and.arrow.up"];
+    return img;
+}
+
+- (BOOL)itemLooksLikeUploadableFile:(id)item {
+    if (!item) return NO;
+    if ([item isKindOfClass:[NSURL class]]) {
+        return ((NSURL *)item).isFileURL;
+    }
+    if ([item isKindOfClass:[NSItemProvider class]]) {
+        NSItemProvider *p = (NSItemProvider *)item;
+        if ([p hasItemConformingToTypeIdentifier:UTTypeFolder.identifier] ||
+            [p hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier] ||
+            [p hasItemConformingToTypeIdentifier:UTTypeData.identifier]) {
+            return YES;
+        }
+        return NO;
+    }
+    if ([item respondsToSelector:@selector(fileURL)]) {
+        id u = [(id<UPFileURLReadable>)item fileURL];
+        if ([u isKindOfClass:[NSURL class]] && ((NSURL *)u).isFileURL) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)canPerformWithActivityItems:(NSArray *)activityItems {
+    for (id item in activityItems) {
+        if ([self itemLooksLikeUploadableFile:item]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)prepareWithActivityItems:(NSArray *)activityItems {
+    self.collectedURLs = [NSMutableArray array];
+    self.collectedProviders = [NSMutableArray array];
+    for (id item in activityItems) {
+        if ([item isKindOfClass:[NSURL class]] && ((NSURL *)item).isFileURL) {
+            [self.collectedURLs addObject:(NSURL *)item];
+        } else if ([item isKindOfClass:[NSItemProvider class]]) {
+            NSItemProvider *p = (NSItemProvider *)item;
+            if ([p hasItemConformingToTypeIdentifier:UTTypeFolder.identifier] ||
+                [p hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier] ||
+                [p hasItemConformingToTypeIdentifier:UTTypeData.identifier]) {
+                [self.collectedProviders addObject:p];
+            }
+        } else if ([item respondsToSelector:@selector(fileURL)]) {
+            id u = [(id<UPFileURLReadable>)item fileURL];
+            if ([u isKindOfClass:[NSURL class]] && ((NSURL *)u).isFileURL) {
+                [self.collectedURLs addObject:(NSURL *)u];
+            }
+        }
+    }
+    UPLog(@"ShareSheet activity prepared: urls=%lu providers=%lu",
+          (unsigned long)self.collectedURLs.count, (unsigned long)self.collectedProviders.count);
+}
+
+- (UIViewController *)activityViewController {
+    NSArray<NSURL *> *started = UPStartSecurityScopes(self.collectedURLs);
+    UPScopeGuard *guard = [[UPScopeGuard alloc] initWithStartedScopes:started];
+    __weak typeof(self) weakSelf = self;
+    UPGitHubUploadViewController *vc =
+        [[UPGitHubUploadViewController alloc] initWithItemURLs:self.collectedURLs
+                                                 itemProviders:self.collectedProviders
+                                                       baseURL:nil
+                                                    scopeGuard:guard
+                                                      onFinish:^(BOOL uploaded) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) {
+            [s activityDidFinish:uploaded];
+        }
+    }];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    nav.presentationController.delegate = vc;
+    return nav;
+}
+
+@end
 
 // MARK: - Built-in Hidden Files Browser (.github/workflows/main.yml & build.yml guaranteed)
 
@@ -2331,6 +2786,7 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
 - (void)toggleURL:(NSURL *)url;
 - (void)cancelFromBrowser;
 - (void)finishWithURLs:(NSArray<NSURL *> *)urls fromViewController:(UIViewController *)vc;
+- (void)presentSendOptionsForURLs:(NSArray<NSURL *> *)urls fromViewController:(UIViewController *)vc;
 - (void)presentFolderActionsForURL:(NSURL *)folderURL fromViewController:(UIViewController *)vc;
 @end
 
@@ -2411,6 +2867,38 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
     }
 }
 
+- (void)presentSendOptionsForURLs:(NSArray<NSURL *> *)urls fromViewController:(UIViewController *)vc {
+    if (self.finished || urls.count == 0) return;
+
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"تم تحديد %lu ملف", (unsigned long)urls.count]
+                                            message:@"اختر طريقة الإرسال (المسار النسبي مثل .github/workflows يُحفظ تلقائياً عند الرفع إلى GitHub):"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    UPStyleInternalAlert(sheet);
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"رفع المحدد مباشرة إلى GitHub (API)"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        UPPresentGitHubUploaderModally(vc, urls, self.rootURL, ^(BOOL uploaded) {
+            if (uploaded) {
+                [self cancelFromBrowser];
+            }
+        });
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"إرسال إلى التطبيق الحالي"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self finishWithURLs:urls fromViewController:vc];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"إلغاء"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+
+    UPPresentOnHostWhenReady(vc, sheet, YES, nil, nil, 10);
+}
+
 - (void)finishWithURLs:(NSArray<NSURL *> *)urls fromViewController:(UIViewController *)vc {
     if (self.finished || urls.count == 0) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
@@ -2455,7 +2943,7 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
     [sheet addAction:[UIAlertAction actionWithTitle:@"رفع المجلد مباشرة إلى GitHub (API)"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
-        UPPresentGitHubUploaderModally(vc, folderURL, ^(BOOL uploaded) {
+        UPPresentGitHubUploaderModally(vc, @[folderURL], nil, ^(BOOL uploaded) {
             if (uploaded) {
                 [self cancelFromBrowser];
             }
@@ -2684,7 +3172,7 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
 }
 
 - (void)sendTapped {
-    [self.session finishWithURLs:[self.session.selectedURLs copy] fromViewController:self];
+    [self.session presentSendOptionsForURLs:[self.session.selectedURLs copy] fromViewController:self];
 }
 
 - (void)selectAllFilesTapped {
@@ -2866,14 +3354,13 @@ static id<UIDocumentPickerDelegate> UPUnwrapDelegate(UIDocumentPickerViewControl
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     id<UIDocumentPickerDelegate> real = self.realDelegate;
-    if (!real) return;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
         UPCleanOldTempBatches();
     });
 
     if (urls.count == 0) {
-        UPDeliverURLs(real, controller, urls);
+        if (real) UPDeliverURLs(real, controller, urls);
         return;
     }
 
@@ -2894,10 +3381,17 @@ static id<UIDocumentPickerDelegate> UPUnwrapDelegate(UIDocumentPickerViewControl
     UPLog(@"didPickDocumentsAtURLs count=%lu hasFolder=%d openHidden=%d openGH=%d origAsCopy=%d",
           (unsigned long)urls.count, hasFolder, openHiddenBrowser, openGitHubUploader, origAsCopy);
 
-    if (openGitHubUploader && urls.count == 1 && UPURLIsRealDirectory(urls.firstObject)) {
-        UPPresentGitHubUploaderFromPicker(controller, savedPresenter, real, urls.firstObject, heldScopes);
+    // Direct GitHub upload works for single files, multiple files, folders, or mixed items
+    if (openGitHubUploader) {
+        UPPresentGitHubUploaderFromPicker(controller, savedPresenter, real, urls, nil, heldScopes);
         return;
     }
+
+    if (!real) {
+        UPStopSecurityScopes(heldScopes);
+        return;
+    }
+
     if (openHiddenBrowser && urls.count == 1 && UPURLIsRealDirectory(urls.firstObject)) {
         UPPresentHiddenBrowser(controller, savedPresenter, real, origAsCopy, urls.firstObject, heldScopes);
         return;
@@ -2944,12 +3438,13 @@ static id<UIDocumentPickerDelegate> UPUnwrapDelegate(UIDocumentPickerViewControl
                                      preferredStyle:UIAlertControllerStyleAlert];
     UIDocumentPickerViewController *strongController = controller;
 
+    [sheet addAction:[UIAlertAction actionWithTitle:@"رفع مباشرة إلى GitHub (API)"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        UPPresentGitHubUploaderFromPicker(strongController, savedPresenter, real, urls, nil, heldScopes);
+    }]];
+
     if (urls.count == 1 && UPURLIsRealDirectory(urls.firstObject)) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"رفع المجلد مباشرة إلى GitHub (API)"
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *action) {
-            UPPresentGitHubUploaderFromPicker(strongController, savedPresenter, real, urls.firstObject, heldScopes);
-        }]];
         [sheet addAction:[UIAlertAction actionWithTitle:@"تصفح الملفات المخفية بالداخل (.github)"
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *action) {
@@ -3361,7 +3856,7 @@ static UIDocumentPickerViewController *UPBuildReplacementPicker(UIDocumentPicker
     return newPicker;
 }
 
-// MARK: - Blur Draggable Floating Mode-Switch Banner (UP4.0)
+// MARK: - Blur Draggable Floating Mode-Switch Banner (UP4.1)
 
 @interface UPBannerHelper : NSObject
 @property (nonatomic, weak) UIDocumentPickerViewController *picker;
@@ -3386,15 +3881,16 @@ static UIDocumentPickerViewController *UPBuildReplacementPicker(UIDocumentPicker
     if (!presenter) return;
 
     UIDocumentPickerViewController *origPicker = UPCallbackController(current);
-    id<UIDocumentPickerDelegate> realDelegate = UPUnwrapDelegate(current) ?: UPUnwrapDelegate(origPicker);
+    // Strongly capture realDelegate across dismiss/re-present transition so weak reference is not dropped
+    id<UIDocumentPickerDelegate> strongDelegate = UPUnwrapDelegate(current) ?: UPUnwrapDelegate(origPicker);
     BOOL origAsCopy = UPDetermineOrigAsCopy(current);
 
     UIDocumentPickerViewController *replacement =
-        UPBuildReplacementPicker(origPicker, presenter, realDelegate, origAsCopy, folderMode, openHidden, openGitHub);
+        UPBuildReplacementPicker(origPicker, presenter, strongDelegate, origAsCopy, folderMode, openHidden, openGitHub);
 
     [current dismissViewControllerAnimated:YES completion:^{
         UPPresentOnHostWhenReady(presenter, replacement, YES, nil, ^{
-            UPDeliverCancel(realDelegate, origPicker);
+            UPDeliverCancel(strongDelegate, origPicker);
         }, 25);
     }];
 }
@@ -3408,7 +3904,27 @@ static UIDocumentPickerViewController *UPBuildReplacementPicker(UIDocumentPicker
 }
 
 - (void)switchToGitHub:(id)sender {
-    [self switchModeFolder:YES openHidden:NO openGitHub:YES];
+    UIDocumentPickerViewController *current = self.picker;
+    if (!current || current.isBeingDismissed) return;
+    UIAlertController *ask =
+        [UIAlertController alertControllerWithTitle:@"رفع إلى GitHub (API)"
+                                            message:@"اختر نوع العناصر المراد رفعها:"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    UPStyleInternalAlert(ask);
+    [ask addAction:[UIAlertAction actionWithTitle:@"ملفات (ملف واحد أو عدة ملفات)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+        [self switchModeFolder:NO openHidden:NO openGitHub:YES];
+    }]];
+    [ask addAction:[UIAlertAction actionWithTitle:@"مجلد كامل (مع .github)"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+        [self switchModeFolder:YES openHidden:NO openGitHub:YES];
+    }]];
+    [ask addAction:[UIAlertAction actionWithTitle:@"إلغاء"
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+    UPPresentOnHostWhenReady(current, ask, YES, nil, nil, 10);
 }
 
 - (void)switchToFolder:(id)sender {
@@ -3508,7 +4024,7 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
     label.textColor = [UIColor labelColor];
     label.lineBreakMode = NSLineBreakByTruncatingTail;
     if (isManaged && openGitHub) {
-        label.text = @"UP4 GitHub";
+        label.text = isFolderMode ? @"GH مجلد" : @"GH ملفات";
     } else if (isManaged && openHidden) {
         label.text = @"UP4 مخفي";
     } else if (isManaged && isFolderMode) {
@@ -3516,19 +4032,17 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
     } else if (isManaged) {
         label.text = @"UP4 ملفات";
     } else {
-        label.text = @"UP4.0";
+        label.text = @"UP4.1";
     }
     [stack addArrangedSubview:label];
 
-    if (!isManaged || isFolderMode) {
+    if (!isManaged || isFolderMode || openGitHub) {
         [stack addArrangedSubview:UPMakePillButton(@"ملفات", [UIColor systemBlueColor], helper, @selector(switchToFiles:))];
     }
     if (!isManaged || !openHidden) {
         [stack addArrangedSubview:UPMakePillButton(@"مخفي", [UIColor systemPurpleColor], helper, @selector(switchToHiddenBrowser:))];
     }
-    if (!isManaged || !openGitHub) {
-        [stack addArrangedSubview:UPMakePillButton(@"GitHub", [UIColor systemIndigoColor], helper, @selector(switchToGitHub:))];
-    }
+    [stack addArrangedSubview:UPMakePillButton(@"GitHub", [UIColor systemIndigoColor], helper, @selector(switchToGitHub:))];
     if (!isManaged || !isFolderMode || openHidden || openGitHub) {
         [stack addArrangedSubview:UPMakePillButton(@"مجلد", [UIColor systemGreenColor], helper, @selector(switchToFolder:))];
     }
@@ -3567,9 +4081,33 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
     [picker.view bringSubviewToFront:pill];
 }
 
-// MARK: - App-Level Picker Interception Group
+// MARK: - App-Level Picker & Share Sheet Interception Group
 
 %group PickerUIGroup
+
+%hook UIActivityViewController
+
+- (instancetype)initWithActivityItems:(NSArray *)activityItems
+                applicationActivities:(NSArray<__kindof UIActivity *> *)applicationActivities {
+    if (activityItems.count > 0) {
+        BOOL alreadyAdded = NO;
+        for (UIActivity *act in applicationActivities) {
+            if ([act isKindOfClass:[UPGitHubUploadActivity class]]) {
+                alreadyAdded = YES;
+                break;
+            }
+        }
+        if (!alreadyAdded) {
+            NSMutableArray<UIActivity *> *augmented =
+                [NSMutableArray arrayWithArray:(applicationActivities ?: @[])];
+            [augmented addObject:[[UPGitHubUploadActivity alloc] init]];
+            return %orig(activityItems, augmented);
+        }
+    }
+    return %orig;
+}
+
+%end
 
 %hook UIDocumentPickerViewController
 
@@ -3713,7 +4251,7 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
     UIViewController *presenter = self;
 
     UIAlertController *chooser =
-        [UIAlertController alertControllerWithTitle:@"UnrestrictedPicker 4.0"
+        [UIAlertController alertControllerWithTitle:@"UnrestrictedPicker 4.1"
                                             message:@"اختر الوضع المناسب:"
                                      preferredStyle:UIAlertControllerStyleAlert];
     UPStyleInternalAlert(chooser);
@@ -3735,13 +4273,22 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
         }
     };
 
+    [chooser addAction:[UIAlertAction actionWithTitle:@"رفع ملفات مباشرة إلى GitHub (API)"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *action) {
+        id<UIDocumentPickerDelegate> realDelegate = UPUnwrapDelegate(picker);
+        UIDocumentPickerViewController *ghFilesPicker =
+            UPBuildReplacementPicker(picker, presenter, realDelegate, origAsCopy, NO, NO, YES);
+        UPPresentOnHostWhenReady(presenter, ghFilesPicker, flag, completion, fallbackToOriginal, 25);
+    }]];
+
     [chooser addAction:[UIAlertAction actionWithTitle:@"رفع مجلد مباشرة إلى GitHub (API)"
                                                 style:UIAlertActionStyleDefault
                                               handler:^(UIAlertAction *action) {
         id<UIDocumentPickerDelegate> realDelegate = UPUnwrapDelegate(picker);
-        UIDocumentPickerViewController *ghPicker =
+        UIDocumentPickerViewController *ghFolderPicker =
             UPBuildReplacementPicker(picker, presenter, realDelegate, origAsCopy, YES, NO, YES);
-        UPPresentOnHostWhenReady(presenter, ghPicker, flag, completion, fallbackToOriginal, 25);
+        UPPresentOnHostWhenReady(presenter, ghFolderPicker, flag, completion, fallbackToOriginal, 25);
     }]];
 
     [chooser addAction:[UIAlertAction actionWithTitle:@"ملفات (كل الصيغ + تحديد متعدد)"
@@ -3847,5 +4394,5 @@ static BOOL UPShouldEnableHiddenFileHooks(NSString *bundleID) {
         %init(PickerUIGroup);
     }
 
-    UPLog(@"Loaded v4.0.0 in %@ (ext=%d hiddenHooks=%d)", bundleID, isExt, enableHidden);
+    UPLog(@"Loaded v4.1.0 in %@ (ext=%d hiddenHooks=%d)", bundleID, isExt, enableHidden);
 }

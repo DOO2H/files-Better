@@ -1,8 +1,8 @@
 Package: com.custom.unrestrictedpicker
 Name: UnrestrictedPicker
-Version: 4.0.0
-Architecture: iphoneos-arm
-Description: System-wide unrestricted file types, hidden dotfiles browser (.github/workflows), multi-selection, safe folder zipping, and direct GitHub folder uploader for iOS.
+Version: 4.1.0
+Architecture: iphoneos-arm64
+Description: System-wide unrestricted file types, hidden dotfiles browser (.github/workflows), multi-selection, safe folder zipping, and direct GitHub API uploader for files and folders (Files app Share Sheet + document pickers).
 Maintainer: Developer
 Author: Developer
 Section: Tweaks
