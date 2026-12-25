@@ -47,7 +47,8 @@ jobs:
 
           if grep -qE 'SecItem(Add|CopyMatching|Update|Delete)' *.x *.m 2>/dev/null; then
             if ! grep -q 'Security' Makefile; then
-              echo "::warning::Keychain API (SecItem*) detected, make sure 'Security' is in UnrestrictedPicker_FRAMEWORKS in Makefile."
+              echo "::error::Keychain API (SecItem*) detected, but 'Security' is missing from Makefile."
+              exit 1
             fi
           fi
 
@@ -224,6 +225,8 @@ jobs:
           fi
           OTOOL=$(find "$THEOS/toolchain/linux/iphone" \( -name "*otool" -o -name "llvm-otool" \) \( -type f -o -type l \) 2>/dev/null | head -n1 || true)
           if [ -n "$OTOOL" ]; then
+            echo "=== Mach-O headers ==="
+            "$OTOOL" -arch all -hv "$DYLIB" 2>/dev/null || "$OTOOL" -hv "$DYLIB" 2>/dev/null || true
             LC_COUNT=$("$OTOOL" -arch all -l "$DYLIB" 2>/dev/null | grep -c "LC_CODE_SIGNATURE" || true)
             if [ -z "$LC_COUNT" ] || [ "$LC_COUNT" -eq 0 ]; then
               LC_COUNT=$("$OTOOL" -l "$DYLIB" 2>/dev/null | grep -c "LC_CODE_SIGNATURE" || true)
