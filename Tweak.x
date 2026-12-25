@@ -383,11 +383,9 @@ static NSURL *UPMakeBatchDirectory(NSError **outError) {
 
 static BOOL UPURLIsRealDirectory(NSURL *url) {
     NSNumber *isDir = nil;
-    NSNumber *isPkg = nil;
     [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-    [url getResourceValue:&isPkg forKey:NSURLIsPackageKey error:nil];
     if (isDir != nil) {
-        return isDir.boolValue && !isPkg.boolValue;
+        return isDir.boolValue;
     }
     BOOL fallbackDir = NO;
     if (url.path.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:url.path isDirectory:&fallbackDir]) {
@@ -1323,7 +1321,10 @@ static NSArray<UPGitHubFileItem *> *UPGitHubScanItems(NSArray<NSURL *> *inputURL
                 [fm enumeratorAtURL:inputURL
          includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey]
                             options:0
-                       errorHandler:^BOOL(NSURL *url, NSError *error) { return YES; }];
+                       errorHandler:^BOOL(NSURL *url, NSError *error) {
+                           UPLog(@"GitHub scan skipped %@: %@", url.path, error);
+                           return YES;
+                       }];
 
             for (NSURL *u in en) {
                 if (token.cancelled) break;
@@ -1489,7 +1490,7 @@ static NSDictionary *UPGitHubRequestJSON(NSURLSession *session,
         [req setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
         [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
         [req setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
-        [req setValue:@"UnrestrictedPicker/4.1.0" forHTTPHeaderField:@"User-Agent"];
+        [req setValue:@"UnrestrictedPicker/4.1.1" forHTTPHeaderField:@"User-Agent"];
         if (bodyData) {
             [req setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
             req.HTTPBody = bodyData;
@@ -1939,6 +1940,9 @@ static NSString *UPPreferredProviderType(NSItemProvider *provider) {
     if ([provider hasItemConformingToTypeIdentifier:UTTypeFolder.identifier]) {
         return UTTypeFolder.identifier;
     }
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeDirectory.identifier]) {
+        return UTTypeDirectory.identifier;
+    }
     if ([provider hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier]) {
         return UTTypeFileURL.identifier;
     }
@@ -1956,7 +1960,11 @@ static NSURL *UPResolveSingleItemProviderSync(NSItemProvider *provider,
                                               NSUInteger index,
                                               UPScopeGuard *scopeGuard) {
     NSString *typeID = UPPreferredProviderType(provider);
-    if (typeID.length == 0) return nil;
+    if (typeID.length == 0) {
+        UPLog(@"ItemProvider[%lu] has no type identifier (registered=%@)",
+              (unsigned long)index, provider.registeredTypeIdentifiers);
+        return nil;
+    }
 
     __block NSURL *resolvedURL = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -1966,6 +1974,9 @@ static NSURL *UPResolveSingleItemProviderSync(NSItemProvider *provider,
 
     [provider loadInPlaceFileRepresentationForTypeIdentifier:typeID
                                            completionHandler:^(NSURL * _Nullable url, BOOL isInPlace, NSError * _Nullable error) {
+        if (error) {
+            UPLog(@"ItemProvider[%lu] inPlace error (%@): %@", (unsigned long)index, typeID, error);
+        }
         if (url && url.isFileURL) {
             if (isInPlace) {
                 if ([url startAccessingSecurityScopedResource]) {
@@ -1973,36 +1984,55 @@ static NSURL *UPResolveSingleItemProviderSync(NSItemProvider *provider,
                 }
                 resolvedURL = url;
             } else {
-                [fm createDirectoryAtURL:slotDir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSError *dirErr = nil;
+                [fm createDirectoryAtURL:slotDir withIntermediateDirectories:YES attributes:nil error:&dirErr];
+                if (dirErr) UPLog(@"ItemProvider[%lu] mkdir error: %@", (unsigned long)index, dirErr);
                 NSString *name = url.lastPathComponent.length > 0 ? url.lastPathComponent : (provider.suggestedName ?: @"file");
                 NSURL *dest = [slotDir URLByAppendingPathComponent:name];
                 [fm removeItemAtURL:dest error:nil];
-                if ([fm copyItemAtURL:url toURL:dest error:nil]) {
+                NSError *copyErr = nil;
+                if ([fm copyItemAtURL:url toURL:dest error:&copyErr]) {
                     resolvedURL = dest;
+                } else {
+                    UPLog(@"ItemProvider[%lu] inPlace copy error (%@ -> %@): %@",
+                          (unsigned long)index, url.path, dest.path, copyErr);
                 }
             }
         }
         dispatch_semaphore_signal(sem);
     }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)));
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC))) != 0) {
+        UPLog(@"ItemProvider[%lu] inPlace timeout (%@)", (unsigned long)index, typeID);
+    }
 
     if (resolvedURL) return resolvedURL;
 
     dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
     [provider loadFileRepresentationForTypeIdentifier:typeID
                                     completionHandler:^(NSURL * _Nullable url, NSError * _Nullable error) {
+        if (error) {
+            UPLog(@"ItemProvider[%lu] loadFile error (%@): %@", (unsigned long)index, typeID, error);
+        }
         if (url && url.isFileURL) {
-            [fm createDirectoryAtURL:slotDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSError *dirErr = nil;
+            [fm createDirectoryAtURL:slotDir withIntermediateDirectories:YES attributes:nil error:&dirErr];
+            if (dirErr) UPLog(@"ItemProvider[%lu] mkdir2 error: %@", (unsigned long)index, dirErr);
             NSString *name = url.lastPathComponent.length > 0 ? url.lastPathComponent : (provider.suggestedName ?: @"file");
             NSURL *dest = [slotDir URLByAppendingPathComponent:name];
             [fm removeItemAtURL:dest error:nil];
-            if ([fm copyItemAtURL:url toURL:dest error:nil]) {
+            NSError *copyErr = nil;
+            if ([fm copyItemAtURL:url toURL:dest error:&copyErr]) {
                 resolvedURL = dest;
+            } else {
+                UPLog(@"ItemProvider[%lu] loadFile copy error (%@ -> %@): %@",
+                      (unsigned long)index, url.path, dest.path, copyErr);
             }
         }
         dispatch_semaphore_signal(sem2);
     }];
-    dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC)));
+    if (dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25.0 * NSEC_PER_SEC))) != 0) {
+        UPLog(@"ItemProvider[%lu] loadFile timeout (%@)", (unsigned long)index, typeID);
+    }
 
     return resolvedURL;
 }
@@ -2372,6 +2402,8 @@ static NSURL *UPResolveSingleItemProviderSync(NSItemProvider *provider,
                 s.uploadButton.enabled = NO;
                 s.uploadButton.alpha = 0.5;
             } else if (items.count == 0) {
+                UPLog(@"GitHub scan returned 0 items (resolved=%lu hidden=%lu skipped=%lu)",
+                      (unsigned long)resolved.count, (unsigned long)hidden, (unsigned long)skipped);
                 s.folderSummaryLabel.textColor = [UIColor systemRedColor];
                 s.folderSummaryLabel.text = @"تعذّر العثور على ملفات صالحة للرفع.";
                 s.uploadButton.enabled = NO;
@@ -2617,6 +2649,7 @@ static void UPPresentGitHubUploaderFromPicker(UIDocumentPickerViewController *pi
                                                        baseURL:commonBaseURL
                                                     scopeGuard:guard
                                                       onFinish:^(BOOL uploaded) {
+        UPLog(@"GitHub uploader finished uploaded=%d", uploaded);
         UPCallDelegateCancelDirect(realDelegate, origPicker);
     }];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
@@ -2684,6 +2717,7 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
     if ([item isKindOfClass:[NSItemProvider class]]) {
         NSItemProvider *p = (NSItemProvider *)item;
         if ([p hasItemConformingToTypeIdentifier:UTTypeFolder.identifier] ||
+            [p hasItemConformingToTypeIdentifier:UTTypeDirectory.identifier] ||
             [p hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier] ||
             [p hasItemConformingToTypeIdentifier:UTTypeData.identifier]) {
             return YES;
@@ -2717,6 +2751,7 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
         } else if ([item isKindOfClass:[NSItemProvider class]]) {
             NSItemProvider *p = (NSItemProvider *)item;
             if ([p hasItemConformingToTypeIdentifier:UTTypeFolder.identifier] ||
+                [p hasItemConformingToTypeIdentifier:UTTypeDirectory.identifier] ||
                 [p hasItemConformingToTypeIdentifier:UTTypeFileURL.identifier] ||
                 [p hasItemConformingToTypeIdentifier:UTTypeData.identifier]) {
                 [self.collectedProviders addObject:p];
@@ -3120,7 +3155,7 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
         NSError *err = nil;
         NSArray<NSURL *> *urls =
             [fm contentsOfDirectoryAtURL:dirURL
-              includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsPackageKey, NSURLFileSizeKey]
+              includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLFileSizeKey]
                                  options:0
                                    error:&err];
         NSMutableArray<UPFileEntry *> *built = [NSMutableArray array];
@@ -3131,16 +3166,14 @@ static void UPPresentGitHubUploaderModally(UIViewController *hostVC,
                 if (junk && !includeJunk) continue;
 
                 NSNumber *isDir = nil;
-                NSNumber *isPkg = nil;
                 NSNumber *sz = nil;
                 [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-                [u getResourceValue:&isPkg forKey:NSURLIsPackageKey error:nil];
                 [u getResourceValue:&sz forKey:NSURLFileSizeKey error:nil];
 
                 UPFileEntry *e = [[UPFileEntry alloc] init];
                 e.url = u;
                 e.name = name;
-                e.isDirectory = (isDir.boolValue && !isPkg.boolValue);
+                e.isDirectory = isDir.boolValue;
                 e.isHiddenDot = UPIsHiddenDotName(name);
                 e.isJunk = junk;
                 e.fileSize = sz ? sz.unsignedLongLongValue : 0;
@@ -3928,7 +3961,9 @@ static UIDocumentPickerViewController *UPBuildReplacementPicker(UIDocumentPicker
 }
 
 - (void)switchToFolder:(id)sender {
-    [self switchModeFolder:YES openHidden:NO openGitHub:NO];
+    UIDocumentPickerViewController *current = self.picker;
+    BOOL keepGitHub = current ? [objc_getAssociatedObject(current, &kOpenGitHubUploaderAfterPickKey) boolValue] : NO;
+    [self switchModeFolder:YES openHidden:NO openGitHub:keepGitHub];
 }
 
 - (void)hideBanner:(id)sender {
@@ -4032,7 +4067,7 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
     } else if (isManaged) {
         label.text = @"UP4 ملفات";
     } else {
-        label.text = @"UP4.1";
+        label.text = @"UP4.1.1";
     }
     [stack addArrangedSubview:label];
 
@@ -4104,6 +4139,20 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
             return %orig(activityItems, augmented);
         }
     }
+    return %orig;
+}
+
+- (instancetype)initWithActivityItemsConfiguration:(id<UIActivityItemsConfigurationReading>)activityItemsConfiguration {
+    if (activityItemsConfiguration &&
+        [activityItemsConfiguration respondsToSelector:@selector(itemProvidersForActivityItemsConfiguration)]) {
+        NSArray<NSItemProvider *> *providers = activityItemsConfiguration.itemProvidersForActivityItemsConfiguration;
+        if ([providers isKindOfClass:[NSArray class]] && providers.count > 0) {
+            UPLog(@"Intercepted initWithActivityItemsConfiguration: providers=%lu", (unsigned long)providers.count);
+            return [self initWithActivityItems:providers
+                         applicationActivities:@[[[UPGitHubUploadActivity alloc] init]]];
+        }
+    }
+    UPLog(@"initWithActivityItemsConfiguration: passed through (no providers)");
     return %orig;
 }
 
@@ -4251,7 +4300,7 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
     UIViewController *presenter = self;
 
     UIAlertController *chooser =
-        [UIAlertController alertControllerWithTitle:@"UnrestrictedPicker 4.1"
+        [UIAlertController alertControllerWithTitle:@"UnrestrictedPicker 4.1.1"
                                             message:@"اختر الوضع المناسب:"
                                      preferredStyle:UIAlertControllerStyleAlert];
     UPStyleInternalAlert(chooser);
@@ -4264,7 +4313,8 @@ static void UPAttachBannerIfNeeded(UIDocumentPickerViewController *picker) {
         } else if (presenter && !presenter.presentedViewController && !presenter.isBeingDismissed) {
             [presenter presentViewController:picker animated:flag completion:completion];
         } else {
-            UPLog(@"fallbackToOriginal: no free host VC available");
+            UPLog(@"fallbackToOriginal: no free host VC (presenter=%@ presented=%@ dismissing=%d)",
+                  presenter, presenter.presentedViewController, presenter.isBeingDismissed);
             id<UIDocumentPickerDelegate> del = UPUnwrapDelegate(picker);
             UPCallDelegateCancelDirect(del, picker);
             if (completion) {
@@ -4390,9 +4440,9 @@ static BOOL UPShouldEnableHiddenFileHooks(NSString *bundleID) {
     }
 
     BOOL isExt = UPBundleIsAppExtension();
-    if (!isExt && objc_getClass("UIDocumentPickerViewController") && objc_getClass("UIViewController")) {
+    if (objc_getClass("UIDocumentPickerViewController") && objc_getClass("UIViewController")) {
         %init(PickerUIGroup);
     }
 
-    UPLog(@"Loaded v4.1.0 in %@ (ext=%d hiddenHooks=%d)", bundleID, isExt, enableHidden);
+    UPLog(@"Loaded v4.1.1 in %@ (ext=%d hiddenHooks=%d)", bundleID, isExt, enableHidden);
 }
